@@ -63,6 +63,42 @@ def apply(source):
         """pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited: bool, staging: u64) -> u64 {
     crate::stirling_policy::transfer_budget(bytes, pressure, critical, limited, staging)
 }""")
+    panel = gpu / "host/panel.rs"
+    replace_once(panel, """fn asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("DARNER_PANEL"))
+}""", """fn asked() -> bool {
+    true
+}""")
+    replace_once(panel, """        ]);
+    }
+    if parts.game {""", """        ]);
+        let (p99, low) = super::stirling_frame_tail();
+        if p99 > 0.0 && low > 0.0 {
+            groups.last_mut().unwrap().push(StatRow::Metric {
+                label: "P99 / 1% LOW".to_owned(),
+                value: format!("{p99:.1} MS / {low:.1}"),
+                color: theme::MUTED, bold: false, small: true,
+            });
+        }
+    }
+    if parts.game {""")
+    replace_once(gpu / "host.rs", "fn frame_times_line(intervals: &mut Vec<f32>) {",
+        """static STIRLING_FRAME_TAIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn stirling_frame_tail() -> (f32, f32) {
+    let packed = STIRLING_FRAME_TAIL.load(std::sync::atomic::Ordering::Relaxed);
+    (f32::from_bits((packed >> 32) as u32), f32::from_bits(packed as u32))
+}
+
+fn frame_times_line(intervals: &mut Vec<f32>) {""")
+    replace_once(gpu / "host.rs", "    intervals.sort_unstable_by(f32::total_cmp);",
+        """    intervals.sort_unstable_by(f32::total_cmp);
+    if let Some((p99, low)) = crate::stirling_policy::frame_tail(intervals) {
+        let packed = (u64::from(p99.to_bits()) << 32) | u64::from(low.to_bits());
+        STIRLING_FRAME_TAIL.store(packed, std::sync::atomic::Ordering::Relaxed);
+        tracing::info!(target: "stirling::performance", p99_ms = p99, low_1pct_fps = low, "rendered frame tail");
+    }""")
     shader_host = source / "crates/darner-shader/src/emit/host.rs"
     replace_once(shader_host, "let Ok(desc) = adapter.GetDesc1() else { continue };\n            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {",
         "let Ok(desc) = adapter.GetDesc1() else { continue };\n            if desc.VendorId != 0x10de || desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {")

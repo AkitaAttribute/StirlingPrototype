@@ -13,9 +13,30 @@ pub(crate) fn transfer_budget(requested: u64, pressure: bool, critical: bool, li
     requested.min(ceiling).min(paced)
 }
 
+pub(crate) fn frame_tail(sorted_ms: &[f32]) -> Option<(f32, f32)> {
+    if sorted_ms.len() < 2 { return None; }
+    let count = sorted_ms.len().div_ceil(100);
+    let tail = &sorted_ms[sorted_ms.len() - count..];
+    let p99 = sorted_ms[((sorted_ms.len() - 1) as f64 * 0.99).round() as usize];
+    let total = tail.iter().map(|&ms| f64::from(ms)).sum::<f64>();
+    if !total.is_finite() || total <= 0.0 || !p99.is_finite() || p99 <= 0.0 { return None; }
+    Some((p99, (1000.0 * count as f64 / total) as f32))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn frame_tail_uses_slowest_one_percent() {
+        let mut ms = vec![10.0; 200];
+        ms[198] = 40.0;
+        ms[199] = 60.0;
+        assert_eq!(frame_tail(&ms), Some((10.0, 20.0)));
+        assert_eq!(frame_tail(&[20.0; 100]), Some((20.0, 50.0)));
+        assert_eq!(frame_tail(&[0.0, 0.0]), None);
+        assert_eq!(frame_tail(&[]), None);
+        assert_eq!(frame_tail(&[10.0]), None);
+    }
     #[test]
     fn empty_queue_preserves_demand() {
         assert_eq!(transfer_budget(128 * MIB, false, false, false, 0), 128 * MIB);

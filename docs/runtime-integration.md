@@ -12,6 +12,10 @@ The integration preserves the loader, HLE, title discovery, file and audio inter
 
 The independent texture-prefetch budget is always active. The policy limits speculative transfer growth as outstanding staging approaches a high-water mark, preserves a small budget under pressure, and never raises the upstream request. There is no runtime policy selection switch. This is a testable hypothesis, not an established FPS improvement. The policy is not a replacement for the whole graphics backend.
 
+## Performance monitoring
+
+The built-in overlay is visible on startup and toggles with F3, using the existing focused-window key handler. The panel's half-second update cadence is retained. Its FPS measures title presents, separately from the frame-generation row. P99 and the reciprocal of the mean of the slowest one percent of rendered-frame intervals are computed from the existing sorted periodic meter samples, published atomically, and included in the normal log even when the overlay is hidden. No additional configuration or external overlay is required.
+
 ## Migration gates
 
 1. Launch the integrated build with the actual user-supplied title; measure genuine rendered FPS, frametime percentiles, CPU submission and GPU idle time, committed RAM, VRAM and transfer volume.
