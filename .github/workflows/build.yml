@@ -10,16 +10,48 @@ permissions:
 jobs:
   build:
     runs-on: windows-2022
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - name: Configure
+      - name: Configure compatibility prototype
         run: cmake -S . -B build -A x64
-      - name: Compile release
+      - name: Compile compatibility prototype
         run: cmake --build build --config Release --parallel
       - name: Compatibility gate
         run: ctest --test-dir build -C Release --output-on-failure
+      - name: Install Rust toolchain
+        run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+      - name: Independent transfer policy tests
+        shell: pwsh
+        run: |
+          rustc +stable --edition=2024 --test runtime/stirling_policy.rs -o build/stirling-policy-tests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & build/stirling-policy-tests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Checkout pinned runtime dependency
+        uses: actions/checkout@v4
+        with:
+          repository: tyr0nsur/Darner
+          ref: 75441c1b5a84ecfe1592ec11eb3f789fc47c50ec
+          path: upstream-runtime
+          persist-credentials: false
+      - name: Apply independent runtime integration
+        run: python runtime/overlay.py upstream-runtime
+      - name: Build optimized game runtime
+        working-directory: upstream-runtime
+        run: cargo +stable build --release --locked -p darner --target x86_64-pc-windows-msvc
+      - name: Stage and verify single executable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item upstream-runtime/target/x86_64-pc-windows-msvc/release/darner.exe dist/StirlingPrototype.exe
+          $version = & dist/StirlingPrototype.exe --stirling-version
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch 'StirlingPrototype runtime baseline') { throw "Runtime smoke test failed: $version" }
+          Write-Output $version
+          & dist/StirlingPrototype.exe --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
           name: StirlingPrototype-Windows-x64-Intel-NVIDIA
-          path: build/Release/StirlingPrototype.exe
+          path: dist/StirlingPrototype.exe
           if-no-files-found: error

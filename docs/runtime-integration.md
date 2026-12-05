@@ -1,0 +1,21 @@
+# Runtime integration
+
+The release workflow builds a single Windows x64 executable from a pinned upstream runtime plus Stirling's source overlay. The existing C++ reference model and native D3D12 tests remain separate build-time gates. They are not yet the live graphics backend.
+
+Upstream dependency: [Darner and its contributors](https://github.com/tyr0nsur/Darner/tree/75441c1b5a84ecfe1592ec11eb3f789fc47c50ec), GPL-3.0-or-later; see its original license and third-party notices. No upstream README, comments, or game assets are copied into this repository. The pinned source and overlay provide the corresponding build inputs. Upstream runtime behavior, including its menu and API names, remains identifiable.
+
+## First runtime milestone
+
+The integration preserves the loader, HLE, title discovery, file and audio interfaces, shader translation, and existing renderer as a baseline. The output is intended to be placed next to the executable in the user-supplied game folder. Use `--stirling-version` to identify the actual runtime build. Settings default to LOCALAPPDATA/StirlingPrototype; an explicit DARNER_HOME overrides this. Hardware selection filters DXGI adapters by NVIDIA vendor ID, disallows fallback to a different device, and checks the Intel CPU vendor on runtime launch. No physical GPU or title is needed for the CI build, but they are required for gameplay validation.
+
+## First live experimental change
+
+Set STIRLING_TRANSFER_POLICY=adaptive before launch to use the independent texture-prefetch budget. The policy limits speculative transfer growth as outstanding staging approaches a high-water mark, preserves a small budget under pressure, and never raises the upstream request. Without the variable, the pinned baseline is unchanged at this call site. This is a testable hypothesis, not an established FPS improvement. The policy is not a replacement for the whole graphics backend.
+
+## Migration gates
+
+1. Build and launch the pinned baseline with the actual user-supplied title; measure genuine rendered FPS, frametime percentiles, CPU submission and GPU idle time, committed RAM, VRAM and transfer volume.
+2. Capture guest resource identities, access ranges, fences, lifetime and independent observations at the API boundary. Extend the existing versioned trace contract; do not derive the reference from the candidate backend.
+3. Replace transfer ownership by resource class, initially linear buffers. Preserve alias identities, concurrent guest CPU writes, and queue completion. Retain fallback for unsupported classes and compare traces before enabling each class.
+4. Migrate descriptors, textures, render targets, indirect commands and graphics queues to the independent backend after correctness and performance gates. Keep shader translation initially, then optimize it with shader-specific tests.
+5. Compare identical save, route, shader-cache state, resolution, console profile and frame-generation settings. Gate every default change on correctness and measured performance. No benchmark or real-title result is claimed by the CI smoke test.

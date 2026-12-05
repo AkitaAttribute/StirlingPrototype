@@ -1,21 +1,26 @@
 # StirlingPrototype
 
-Independent Windows x64 graphics-memory compatibility research targeting Intel CPUs and NVIDIA discrete GPUs. A guest-level trace contract, byte-array reference model, ownership-based backend and native Direct3D 12 validation are implemented. This is not yet a game launcher.
+Independent graphics-memory compatibility research for Windows x64, Intel CPUs and NVIDIA GPUs.
 
-## Build
+The release workflow now integrates a pinned Darner runtime dependency with an independently maintained source overlay. Existing Stirling C++ memory and native Direct3D 12 validation remain separate compatibility gates while the live renderer is migrated. The first experimental live feature is adaptive transfer pacing; the default rendering path is still the upstream baseline.
+
+Download the single executable from a successful Actions build. Place it alongside the executable in your own game directory. Runtime execution has not been verified with a title or physical NVIDIA hardware. Identify the integration with:
+
+    StirlingPrototype.exe --stirling-version
+
+For an experimental run in PowerShell:
+
+    $env:STIRLING_TRANSFER_POLICY = 'adaptive'
+    .\StirlingPrototype.exe
+
+Remove the variable to return to the baseline. Use the same title settings and save when comparing.
+
+For independent C++ prototype tests:
 
     cmake -S . -B build -A x64
     cmake --build build --config Release
     ctest --test-dir build -C Release --output-on-failure
 
-The single distributable is build/Release/StirlingPrototype.exe.
+The CMake output is a diagnostic executable, not the game runtime. The Actions artifact is the integrated runtime only.
 
-    StirlingPrototype.exe --self-test
-    StirlingPrototype.exe --generate-trace compatibility.stir
-    StirlingPrototype.exe --replay compatibility.stir
-    StirlingPrototype.exe --native-replay compatibility.stir
-    StirlingPrototype.exe --hardware-test
-
-The hardware mode requires Intel and NVIDIA. It exercises real DMA, GPU-local arenas, batched uploads, compute shaders, indirect dispatch, a texture UAV, GPU-side cross-queue dependencies, and a golden-image raster/depth/mip test. The software gate and D3D12 WARP validation run without a discrete GPU. WARP is used only as a test adapter in the same executable, not as a supported game target. A hosted CI pass is not evidence of hardware or game compatibility.
-
-See docs/compatibility.md for the implemented contract and integration boundaries.
+See [runtime integration](docs/runtime-integration.md) and [compatibility contract](docs/compatibility.md).
