@@ -2,18 +2,9 @@
 
 Independent graphics-memory compatibility research for Windows x64, Intel CPUs and NVIDIA GPUs.
 
-The release workflow now integrates a pinned Darner runtime dependency with an independently maintained source overlay. Existing Stirling C++ memory and native Direct3D 12 validation remain separate compatibility gates while the live renderer is migrated. The first experimental live feature is adaptive transfer pacing; the default rendering path is still the upstream baseline.
+Download the single executable from a successful Actions build, place it alongside the executable in your own game directory, and double-click it. No arguments, environment variables or alternate builds are required. Startup and runtime logs named stirling-*.log are written beside StirlingPrototype.exe automatically. The ten most recent Stirling logs are retained; logs from other programs are not rotated.
 
-Download the single executable from a successful Actions build. Place it alongside the executable in your own game directory. Runtime execution has not been verified with a title or physical NVIDIA hardware. Identify the integration with:
-
-    StirlingPrototype.exe --stirling-version
-
-For an experimental run in PowerShell:
-
-    $env:STIRLING_TRANSFER_POLICY = 'adaptive'
-    .\StirlingPrototype.exe
-
-Remove the variable to return to the baseline. Use the same title settings and save when comparing.
+The runtime uses a pinned Darner dependency with an independent source overlay and automatic adaptive transfer pacing. Existing Stirling C++ memory and native Direct3D 12 validation remain separate compatibility gates while the live renderer is migrated. Runtime execution and performance have not yet been verified with a title or physical NVIDIA hardware.
 
 For independent C++ prototype tests:
 

@@ -20,15 +20,14 @@ def apply(source):
     replace_once(app, "fn main() -> Result<()> {\n    let command_line: Vec<_> = std::env::args_os().collect();",
         """fn main() -> Result<()> {
     let command_line: Vec<_> = std::env::args_os().collect();
-    if command_line.get(1).is_some_and(|v| v == "--stirling-version") {
-        println!("StirlingPrototype runtime baseline """ + PIN + """; experimental transfer pacing available");
-        return Ok(());
-    }
     #[cfg(target_arch = "x86_64")]
     if !command_line.iter().skip(1).any(|a| a == "--help" || a == "-h" || a == "--version" || a == "-V") {
         let id = std::arch::x86_64::__cpuid(0);
         if (id.ebx, id.edx, id.ecx) != (0x756e6547, 0x49656e69, 0x6c65746e) {
-            anyhow::bail!("StirlingPrototype requires an Intel x86-64 CPU");
+            let error = anyhow::anyhow!("StirlingPrototype requires an Intel x86-64 CPU");
+            #[cfg(windows)]
+            play::record_startup_error(&error);
+            return Err(error);
         }
     }
     if std::env::var_os("DARNER_HOME").is_none() {
@@ -37,17 +36,33 @@ def apply(source):
         }
     }""")
     replace_once(app, "darner_core::renamed::carry_over_with(!only_looking);", "let _ = only_looking;")
+    play = source / "apps/darner/src/play.rs"
+    replace_once(play, 'let logs = std::path::absolute(home.join("logs")).context("resolving the play log directory")?;',
+        'let logs = here.clone();')
+    replace_once(play, 'let log = log_file(&home()?.join("logs"))?;',
+        'let executable = std::env::current_exe()?;\n        let directory = executable.parent().context("resolving executable directory")?;\n        let log = log_file(directory)?;')
+    replace_once(play, 'const LOG_PREFIX: &str = "darner-play-";', 'const LOG_PREFIX: &str = "stirling-";')
+    replace_once(play, '.filter_map(|e| Some((log_stamp(&e.file_name().to_string_lossy())?.to_owned(), e.path())))',
+        '.filter(|e| e.file_name().to_string_lossy().starts_with(LOG_PREFIX))\n        .filter_map(|e| Some((log_stamp(&e.file_name().to_string_lossy())?.to_owned(), e.path())))')
+    replace_once(play, 'check_for_update(update_check_off(&menu, &o.more, update_check.as_deref()));',
+        'let _ = update_check;\n    check_for_update(true);')
     gpu = source / "crates/darner-gpu/src"
     policy = gpu / "stirling_policy.rs"
     policy.write_text((ROOT / "stirling_policy.rs").read_text(encoding="utf-8"), encoding="utf-8")
     replace_once(gpu / "lib.rs", "#[cfg(windows)]\nmod ahead;", "#[cfg(windows)]\nmod stirling_policy;\n#[cfg(windows)]\nmod ahead;")
     replace_once(gpu / "residency.rs",
-        "pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited: bool, staging: u64) -> u64 {",
         """pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited: bool, staging: u64) -> u64 {
-    static EXPERIMENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *EXPERIMENT.get_or_init(|| std::env::var("STIRLING_TRANSFER_POLICY").is_ok_and(|s| s == "adaptive")) {
-        return crate::stirling_policy::transfer_budget(bytes, pressure, critical, limited, staging);
-    }""")
+    if critical {
+        bytes.min(16 << 20)
+    } else if pressure || (limited && staging >= GIB) {
+        bytes.min(64 << 20)
+    } else {
+        bytes
+    }
+}""",
+        """pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited: bool, staging: u64) -> u64 {
+    crate::stirling_policy::transfer_budget(bytes, pressure, critical, limited, staging)
+}""")
     shader_host = source / "crates/darner-shader/src/emit/host.rs"
     replace_once(shader_host, "let Ok(desc) = adapter.GetDesc1() else { continue };\n            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {",
         "let Ok(desc) = adapter.GetDesc1() else { continue };\n            if desc.VendorId != 0x10de || desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {")
