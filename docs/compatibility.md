@@ -1,27 +1,32 @@
-# Compatibility contract, revision 1
+# Compatibility contract
 
-Observable bytes, physical-page identity, guest address mappings, resource lifetime and explicit synchronization order are the contract. Host pointer values and allocation layout are not. The canonical model is deliberately independent of the ownership implementation. GPU-side reads in the software tests are observations; in the hardware smoke test they use a diagnostic readback. The ownership engine counts only transfers required for coherence, not diagnostic or simulated GPU operations.
+Observable bytes, physical-page identity, guest address mappings, resource lifetime and explicit synchronization order are the contract. Host pointer values and allocation layout are not. The canonical byte-array model is independent of the ownership implementation.
 
-## Existing gate
+## Current validation
 
-- CPU and GPU partial/full writes, ownership transitions, no eager return, no redundant synchronization.
-- Aliases, remapping, page reuse, failed accesses and address overflow.
-- Seeded 100,000-operation differential run and full final-page comparison.
-- Three logical queues with fence dependencies and FIFO ordering.
-- 12,000-page / 60,000-write synthetic stress workload.
-- Optional NVIDIA hardware smoke test with a real D3D12 copy queue and Intel CPUID check.
+- CPU and GPU partial/full writes, ownership transitions, no eager return and no redundant synchronization.
+- Aliases, remapping, page reuse, failed accesses, overflow and a deterministic three-queue dependency model.
+- 100,000 seeded differential operations and 12,000-page / 60,000-write synthetic stress workload.
+- Versioned guest-operation capture/replay with explicit observation records and bounded decoding.
+- Native Windows write-watch detection for controlled, CPU-owned allocations.
+- NVIDIA D3D12 hardware checks: physical aliasing, default-heap arenas, triple-buffered upload batches, GPU-side cross-queue fences, compute shader dispatch, indirect dispatch, UAV descriptors, texture writes and readback comparison. Hardware checks are optional locally, not proof of compatibility on hosted CI.
 
-## Scope
+## Trace integration
 
-The current implementation is a memory contract prototype, not a guest API or renderer. Its software storage simulates shader writes. The hardware storage currently uses synchronous DMA copies, one default resource per physical page, and a single reusable staging pair. It is intended to prove data transport, not performance. The logical scheduler is not yet integrated with a native GPU command scheduler. The model assumes access is mediated by the API and is single-threaded; arbitrary native guest CPU accesses, concurrent fences, partial writes by shaders, and page faults are not yet implemented.
+src/capture.hpp exposes a producer API. The producer is expected to call it before the guest graphics API decides how to implement the operation, and capture independent observations from the reference runtime. STIRTRC1 is little-endian: eight ASCII signature bytes, a uint64 event count, then events consisting of a uint8 opcode, three uint64 operands, uint64 payload length and payload bytes. The numeric opcode definitions live in src/trace.hpp. Trace files are external to the repository. The current event set covers canonical memory, aliasing, bound linear views and a deterministic XOR dispatch. It does not represent the full Xbox command vocabulary.
 
-## Integration and release gates
+## Native memory engine
 
-1. Define a versioned guest-level trace format: physical allocations, alias mappings, CPU dirty data, resource views, descriptors, draw/dispatch inputs, barriers, queue fences and expected observation records.
-2. Add a capture adapter at the guest API entry points and capture an existing known-working runtime; do not use translated host commands as the only reference.
-3. Implement deterministic shader and descriptor tests, indirect arguments, texture views, tiled resources, GPU-generated geometry, and resource lifetimes; compare intermediate results as well as presented images. Floating-point and unordered atomic outcomes need semantic tolerances.
-4. Replace per-page native allocations with suballocated arenas; batch transfers, track fence ownership per physical range, implement safe native CPU access detection and asynchronous GPU readback. Measure GPU idle time, CPU submission, PCIe traffic and 1% low frame rates.
-5. Run the same trace against both working and candidate implementations, plus independent expected results for known defects. Do not promote the candidate based solely on the software oracle or hardware smoke test.
-6. Validate actual gameplay captures and real hardware before claiming game compatibility.
+The hardware smoke path suballocates 4 KiB slots from 16 MiB default-heap buffers. Uploads record into a ring of three 4 MiB upload contexts. Each context owns an allocator and fence ticket; reuse waits only when its own ticket is incomplete. Reads submit outstanding writes before copying to a readback buffer. GPU read operations in the software suite are simulated observations, not native shader operations. The independent native compute test issues a copy, compute and copy submission with queue waits instead of CPU waits.
 
-Capture data should remain external to the repository; synthetic test inputs are generated in source.
+The write-watch adapter is only suitable for controlled CPU-owned allocations; its current implementation is not safe for mixed CPU/GPU writes to the same page or arbitrary concurrently executing guest code. The native arena and the native compute example are not yet a unified command execution backend. The trace interpreter is synchronous and its barrier currently marks an observation boundary rather than generating a native resource barrier.
+
+## Integration gates
+
+- Integrate a guest API capture producer with an existing working runtime. Real reference captures, the actual title ABI and a complete shader translation path are not included.
+- Extend the trace vocabulary to real command lists, indirect arguments, descriptor heaps, texture formats, mips, tiling, pipeline state, ray tracing and queue fences.
+- Connect native execution with ownership and enforce versioned resource lifetime, safe concurrent guest-memory faults, GPU-side dependencies, batched readback and eviction.
+- Compare both backends against representative gameplay captures and independent expected outputs for known defects. Measure CPU submission, GPU idle time, PCIe traffic and low-percentile frame rates.
+- Require hardware and real-title validation before claiming a playable runtime.
+
+The reference game runtime, its loader and its source are not distributed with StirlingPrototype.
