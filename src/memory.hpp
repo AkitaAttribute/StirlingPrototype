@@ -57,6 +57,11 @@ public:
     virtual void release(PageId) = 0;
     virtual void write(PageId, std::size_t, const Byte*, std::size_t) = 0;
     virtual void read(PageId, std::size_t, Byte*, std::size_t) = 0;
+    virtual void xor_bytes(PageId id, std::size_t offset, std::size_t count, Byte mask) {
+        std::vector<Byte> bytes(count); read(id,offset,bytes.data(),count);
+        for(auto& b:bytes)b^=mask;
+        write(id,offset,bytes.data(),count);
+    }
 };
 class SoftwareStorage final : public GpuStorage {
     std::unordered_map<PageId, Page> pages_;
@@ -126,6 +131,13 @@ public:
         }
         return out;
     }
+    void xor_bytes(Address va,std::size_t n,Byte mask) {
+        const auto spans=space_.resolve(va,n);
+        for(auto s:spans) {
+            auto& p=pages_.at(s.id);make_visible(s.id,p,Side::gpu);
+            gpu_.xor_bytes(s.id,s.offset,s.length,mask);p.owner=Owner::gpu;
+        }
+    }
     void write(Side side, Address va, const std::vector<Byte>& bytes) {
         const auto spans=space_.resolve(va,bytes.size());
         std::size_t at=0;
@@ -177,6 +189,11 @@ public:
             result.push_back(pages_.at(id)[off]);
         }
         return result;
+    }
+    void xor_bytes(Address va,std::size_t n,Byte mask) {
+        if(n && n-1>std::numeric_limits<Address>::max()-va)throw std::out_of_range("overflow");
+        for(std::size_t i=0;i<n;++i)translate(va+i);
+        for(std::size_t i=0;i<n;++i){auto [id,off]=translate(va+i);pages_.at(id)[off]^=mask;}
     }
     void write(Side,Address va,const std::vector<Byte>& data) {
         if (data.size() && data.size()-1>std::numeric_limits<Address>::max()-va) throw std::out_of_range("overflow");

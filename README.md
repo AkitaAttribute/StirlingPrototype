@@ -13,6 +13,7 @@ The single distributable is build/Release/StirlingPrototype.exe.
     StirlingPrototype.exe --self-test
     StirlingPrototype.exe --generate-trace compatibility.stir
     StirlingPrototype.exe --replay compatibility.stir
+    StirlingPrototype.exe --native-replay compatibility.stir
     StirlingPrototype.exe --hardware-test
 
 The hardware mode requires Intel and NVIDIA. It exercises real DMA, GPU-local arenas, batched uploads, compute shaders, indirect dispatch, a texture UAV, and GPU-side cross-queue dependencies. The software gate runs without a discrete GPU. A hosted CI pass is not evidence of hardware or game compatibility.

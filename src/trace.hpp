@@ -12,6 +12,8 @@ using Trace=std::vector<Event>;
 void save_trace(const std::filesystem::path&,const Trace&);
 Trace load_trace(const std::filesystem::path&);
 void replay_trace(const Trace&);
+void replay_trace(const Trace&,GpuStorage&);
+int native_replay(const Trace&);
 Trace sample_trace();
 int trace_test();
 int native_watch_test();

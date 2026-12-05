@@ -1,4 +1,5 @@
 #include "trace.hpp"
+#include "capture.hpp"
 #include <fstream>
 #include <iostream>
 #include <random>
@@ -45,9 +46,7 @@ public:
             memory_.write(Side::gpu,e.a,data);break;
         }
         case Op::xor_bytes: {
-            auto data=memory_.read(Side::gpu,e.a,size(e.b));
-            for(auto& v:data)v^=static_cast<Byte>(e.c);
-            memory_.write(Side::gpu,e.a,data);break;
+            memory_.xor_bytes(e.a,size(e.b),static_cast<Byte>(e.c));break;
         }
         case Op::view:
             if(!e.c || !views_.emplace(e.a,View{e.b,size(e.c)}).second)throw std::invalid_argument("invalid view");
@@ -58,9 +57,7 @@ public:
             auto v=views_.at(bindings_.at(e.a));
             auto n=size(e.b);
             if(n>v.length)throw std::out_of_range("dispatch exceeds view");
-            auto data=memory_.read(Side::gpu,v.address,n);
-            for(auto& x:data)x^=static_cast<Byte>(e.c);
-            memory_.write(Side::gpu,v.address,data);break;
+            memory_.xor_bytes(v.address,n,static_cast<Byte>(e.c));break;
         }
         case Op::destroy_view:
             if(!views_.erase(e.a))throw std::invalid_argument("unknown view");
@@ -110,9 +107,8 @@ Trace load_trace(const std::filesystem::path& p) {
     if(f.peek()!=std::char_traits<char>::eof())throw std::runtime_error("unexpected trailing data");
     return trace;
 }
-void replay_trace(const Trace& trace) {
+void replay_trace(const Trace& trace,GpuStorage& storage) {
     ReferenceMemory reference;
-    SoftwareStorage storage;
     OwnedMemory candidate(storage);
     Interpreter<ReferenceMemory> r(reference);
     Interpreter<OwnedMemory> c(candidate);
@@ -126,6 +122,7 @@ void replay_trace(const Trace& trace) {
         }
     }
 }
+void replay_trace(const Trace& trace) { SoftwareStorage storage;replay_trace(trace,storage); }
 Trace sample_trace() {
     return {
         {Op::allocate,1},{Op::allocate,2},{Op::map,0,1},{Op::map,4096,2},{Op::map,8192,1},
@@ -142,6 +139,12 @@ Trace sample_trace() {
 int trace_test() {
     auto t=sample_trace();
     replay_trace(t);
+    Capture capture;capture.allocate(3);capture.map(0,3);capture.map(4096,3);
+    capture.write(Side::cpu,0,{0x12,0x23,0x34,0x45,0x56});
+    capture.view(6,4096+1,3);capture.bind(0,6);capture.dispatch_xor(0,3,0xFF);
+    capture.observe(Side::cpu,0,{0x12,0xDC,0xCB,0xBA,0x56});
+    capture.destroy_view(6);capture.unmap(0);capture.unmap(4096);capture.release(3);
+    replay_trace(capture.events());
     auto invalid=t;
     invalid[6].bytes[0]=99;
     bool rejected=false;

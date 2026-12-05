@@ -15,12 +15,13 @@ int main(int argc,char** argv) {
         if(argc==3&&command=="--generate-trace") {
             stirling::save_trace(argv[2],stirling::sample_trace());return 0;
         }
+        if(argc==3&&command=="--native-replay")return stirling::native_replay(stirling::load_trace(argv[2]));
         if(argc==3&&command=="--replay") {
             auto events=stirling::load_trace(argv[2]);stirling::replay_trace(events);
             std::cout<<"PASS "<<events.size()<<" replay events\n";return 0;
         }
         std::cout<<"StirlingPrototype: graphics compatibility runtime\n"
-                   "Usage: --self-test | --hardware-test | --generate-trace FILE | --replay FILE\n";
+                   "Usage: --self-test | --hardware-test | --generate-trace FILE | --replay FILE | --native-replay FILE\n";
         return argc==1?0:2;
     } catch(const std::exception& e) {std::cerr<<"FAIL: "<<e.what()<<'\n';return 1;}
 }

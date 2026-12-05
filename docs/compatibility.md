@@ -19,7 +19,7 @@ src/capture.hpp exposes a producer API. The producer is expected to call it befo
 
 The hardware smoke path suballocates 4 KiB slots from 16 MiB default-heap buffers. Uploads record into a ring of three 4 MiB upload contexts. Each context owns an allocator and fence ticket; reuse waits only when its own ticket is incomplete. Reads submit outstanding writes before copying to a readback buffer. GPU read operations in the software suite are simulated observations, not native shader operations. The independent native compute test issues a copy, compute and copy submission with queue waits instead of CPU waits.
 
-The write-watch adapter is only suitable for controlled CPU-owned allocations; its current implementation is not safe for mixed CPU/GPU writes to the same page or arbitrary concurrently executing guest code. The native arena and the native compute example are not yet a unified command execution backend. The trace interpreter is synchronous and its barrier currently marks an observation boundary rather than generating a native resource barrier.
+The write-watch adapter is only suitable for controlled CPU-owned allocations; its current implementation is not safe for mixed CPU/GPU writes to the same page or arbitrary concurrently executing guest code. Guest trace XOR dispatch now runs on the native arena with byte-granular shader masks; the broader compute/texture test remains separate. Other trace GPU operations still use diagnostic transport rather than a complete native command translation backend. The trace interpreter is synchronous and its barrier currently marks an observation boundary rather than generating a native resource barrier.
 
 ## Integration gates
 
