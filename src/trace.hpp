@@ -18,4 +18,5 @@ Trace sample_trace();
 int trace_test();
 int native_watch_test();
 int native_compute_test(bool software_test=false);
+int native_draw_test(bool software_test=false);
 }

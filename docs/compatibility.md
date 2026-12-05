@@ -9,7 +9,7 @@ Observable bytes, physical-page identity, guest address mappings, resource lifet
 - 100,000 seeded differential operations and 12,000-page / 60,000-write synthetic stress workload.
 - Versioned guest-operation capture/replay with explicit observation records and bounded decoding.
 - Native Windows write-watch detection for controlled, CPU-owned allocations.
-- NVIDIA D3D12 hardware checks: physical aliasing, default-heap arenas, triple-buffered upload batches, GPU-side cross-queue fences, compute shader dispatch, indirect dispatch, UAV descriptors, texture writes and readback comparison. The same D3D12 contract is also tested in CI using WARP. That verifies API behavior, not NVIDIA performance or compatibility.
+- NVIDIA D3D12 hardware checks: physical aliasing, default-heap arenas, triple-buffered upload batches, GPU-side cross-queue fences, compute shader dispatch, indirect dispatch, UAV descriptors, texture writes, indexed rasterization, mip selection, depth and scissor golden-image comparison. The same D3D12 contract is also tested in CI using WARP. That verifies API behavior, not NVIDIA performance or compatibility.
 
 ## Trace integration
 

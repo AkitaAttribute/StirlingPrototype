@@ -11,7 +11,7 @@ int main(int argc,char** argv) {
         }
         if(argc==2&&(command=="--hardware-test"||command=="--ci-gpu-test")) {
             const bool software=command=="--ci-gpu-test";
-            stirling::hardware_test(software);return stirling::native_compute_test(software);
+            stirling::hardware_test(software);stirling::native_compute_test(software);return stirling::native_draw_test(software);
         }
         if(argc==3&&command=="--generate-trace") {
             stirling::save_trace(argv[2],stirling::sample_trace());return 0;
