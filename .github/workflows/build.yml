@@ -1,0 +1,25 @@
+name: Windows x64 release
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -A x64
+      - name: Compile release
+        run: cmake --build build --config Release --parallel
+      - name: Compatibility gate
+        run: ctest --test-dir build -C Release --output-on-failure
+      - uses: actions/upload-artifact@v4
+        with:
+          name: StirlingPrototype-Windows-x64-Intel-NVIDIA
+          path: build/Release/StirlingPrototype.exe
+          if-no-files-found: error
