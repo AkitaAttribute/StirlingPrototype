@@ -123,10 +123,15 @@ void main(uint3 tid:SV_DispatchThreadID) {
         if(offset>page_size||n>page_size-offset)throw std::out_of_range("GPU range");
     }
 public:
-    NativeStorage() {
-        if(!intel_cpu())throw std::runtime_error("hardware mode requires Intel CPU");
+    explicit NativeStorage(bool software_test=false) {
+        if(!software_test&&!intel_cpu())throw std::runtime_error("hardware mode requires Intel CPU");
         ComPtr<IDXGIFactory1> factory;verify(CreateDXGIFactory1(IID_PPV_ARGS(&factory)),"DXGI factory");
-        for(UINT i=0;;++i) {
+        if(software_test) {
+            ComPtr<IDXGIFactory4> modern;verify(factory.As(&modern),"WARP factory");
+            ComPtr<IDXGIAdapter> warp;verify(modern->EnumWarpAdapter(IID_PPV_ARGS(&warp)),"WARP adapter");
+            verify(D3D12CreateDevice(warp.Get(),D3D_FEATURE_LEVEL_12_0,IID_PPV_ARGS(&device_)),"WARP test device");
+        }
+        for(UINT i=0;!software_test;++i) {
             ComPtr<IDXGIAdapter1> adapter;HRESULT hr=factory->EnumAdapters1(i,&adapter);
             if(hr==DXGI_ERROR_NOT_FOUND)break;
             verify(hr,"enumerate adapter");
@@ -215,8 +220,8 @@ int native_replay(const Trace& trace) {
     NativeStorage gpu;replay_trace(trace,gpu);gpu.finish();
     std::cout<<"PASS native differential trace; submissions "<<gpu.submissions()<<", CPU waits "<<gpu.waits()<<'\n';return 0;
 }
-int hardware_test() {
-    NativeStorage gpu;
+int hardware_test(bool software_test) {
+    NativeStorage gpu(software_test);
     OwnedMemory m(gpu);
     m.allocate(1);m.map(0,1);m.map(page_size,1);
     m.write(Side::cpu,0,std::vector<Byte>(page_size,42));

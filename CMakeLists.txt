@@ -11,6 +11,8 @@ set_property(TARGET StirlingPrototype PROPERTY MSVC_RUNTIME_LIBRARY "MultiThread
 target_link_libraries(StirlingPrototype PRIVATE d3d12 dxgi d3dcompiler)
 enable_testing()
 add_test(NAME compatibility COMMAND StirlingPrototype --self-test)
+add_test(NAME d3d12_contract COMMAND StirlingPrototype --ci-gpu-test)
+set_tests_properties(d3d12_contract PROPERTIES TIMEOUT 120)
 add_test(NAME create_trace COMMAND StirlingPrototype --generate-trace "${CMAKE_CURRENT_BINARY_DIR}/compatibility.stir")
 add_test(NAME replay_trace COMMAND StirlingPrototype --replay "${CMAKE_CURRENT_BINARY_DIR}/compatibility.stir")
 set_tests_properties(create_trace PROPERTIES FIXTURES_SETUP trace_fixture)

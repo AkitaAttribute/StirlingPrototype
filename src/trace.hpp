@@ -17,5 +17,5 @@ int native_replay(const Trace&);
 Trace sample_trace();
 int trace_test();
 int native_watch_test();
-int native_compute_test();
+int native_compute_test(bool software_test=false);
 }

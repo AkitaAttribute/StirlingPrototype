@@ -11,8 +11,13 @@ using Microsoft::WRL::ComPtr;
 void ok(HRESULT hr,const char* operation) {
     if(FAILED(hr))throw std::runtime_error(std::string(operation)+" HRESULT "+std::to_string(static_cast<unsigned long>(hr)));
 }
-ComPtr<ID3D12Device> select_device() {
+ComPtr<ID3D12Device> select_device(bool software_test) {
     ComPtr<IDXGIFactory1> factory;ok(CreateDXGIFactory1(IID_PPV_ARGS(&factory)),"factory");
+    if(software_test) {
+        ComPtr<IDXGIFactory4> modern;ok(factory.As(&modern),"WARP factory");
+        ComPtr<IDXGIAdapter> warp;ok(modern->EnumWarpAdapter(IID_PPV_ARGS(&warp)),"WARP adapter");
+        ComPtr<ID3D12Device> d;ok(D3D12CreateDevice(warp.Get(),D3D_FEATURE_LEVEL_12_0,IID_PPV_ARGS(&d)),"WARP device");return d;
+    }
     for(UINT i=0;;++i) {
         ComPtr<IDXGIAdapter1> a;
         auto hr=factory->EnumAdapters1(i,&a);
@@ -73,8 +78,8 @@ void transition(ID3D12GraphicsCommandList* l,ID3D12Resource* r,D3D12_RESOURCE_ST
     l->ResourceBarrier(1,&b);
 }
 }
-int native_compute_test() {
-    auto device=select_device();auto* d=device.Get();
+int native_compute_test(bool software_test) {
+    auto device=select_device(software_test);auto* d=device.Get();
     constexpr UINT n=256, bytes=n*4;
     auto input=buffer(d,bytes,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     auto upload=buffer(d,bytes,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);

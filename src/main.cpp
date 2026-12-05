@@ -2,15 +2,16 @@
 #include <exception>
 #include <iostream>
 #include <string_view>
-namespace stirling { int self_test(); int hardware_test(); }
+namespace stirling { int self_test(); int hardware_test(bool software_test=false); }
 int main(int argc,char** argv) {
     try {
         const auto command=argc>1?std::string_view(argv[1]):std::string_view();
         if(argc==2&&command=="--self-test") {
             stirling::self_test();stirling::trace_test();stirling::native_watch_test();return 0;
         }
-        if(argc==2&&command=="--hardware-test") {
-            stirling::hardware_test();return stirling::native_compute_test();
+        if(argc==2&&(command=="--hardware-test"||command=="--ci-gpu-test")) {
+            const bool software=command=="--ci-gpu-test";
+            stirling::hardware_test(software);return stirling::native_compute_test(software);
         }
         if(argc==3&&command=="--generate-trace") {
             stirling::save_trace(argv[2],stirling::sample_trace());return 0;
