@@ -58,6 +58,7 @@ SHADER = [
     "a_ballot_inside_a_wave_wide_branch_of_several_console_waves_stays_refused",
     "wave64_uav_write_then_read_without_lane_reads_or_lds_orders_across_halves",
     "wave64_uav_order_negative_controls_and_divergent_safety",
+    "exact64_values",
 ]
 
 def run_group(root, package, features, names, output):
