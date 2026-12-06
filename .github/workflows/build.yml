@@ -1,27 +1,114 @@
-name: Windows x64 release
+name: Build time optimization
 on:
   push:
-    branches: [main, experimental-renderer]
-  pull_request:
-    branches: [main]
+    branches: [build-time-optimization]
   workflow_dispatch:
+    inputs:
+      profile:
+        description: Compiler profile (one executable per run)
+        type: choice
+        options: [thin, original, fast]
+        default: thin
+      cold:
+        description: Ignore existing compiled cache for a cold compilation comparison
+        type: boolean
+        default: false
 permissions:
   contents: read
+concurrency:
+  group: build-time-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   build:
     runs-on: windows-2022
     timeout-minutes: 60
+    env:
+      STIRLING_BUILD_PROFILE: ${{ inputs.profile || 'thin' }}
+      STIRLING_COLD_BUILD: ${{ inputs.cold && 'true' || 'false' }}
+      CARGO_TERM_COLOR: never
     steps:
       - uses: actions/checkout@v4
-      - name: Configure compatibility prototype
-        run: cmake -S . -B build -A x64
-      - name: Compile compatibility prototype
-        run: cmake --build build --config Release --parallel
-      - name: Compatibility gate
-        run: ctest --test-dir build -C Release --output-on-failure
       - name: Install Rust toolchain
         run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
-      - name: Independent transfer policy tests
+      - name: Checkout pinned runtime dependency
+        uses: actions/checkout@v4
+        with:
+          repository: tyr0nsur/Darner
+          ref: 75441c1b5a84ecfe1592ec11eb3f789fc47c50ec
+          path: upstream-runtime
+          persist-credentials: false
+      - name: Apply independent runtime integration
+        run: python runtime/overlay.py upstream-runtime
+      - name: Verify cache logic
+        run: python -m unittest discover -s ci -p 'test_*.py' -v
+      - name: Select build profile and cache identity
+        id: identity
+        run: python ci/build_runtime.py identify upstream-runtime
+      - name: Restore downloaded Rust dependencies
+        id: registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+          key: stirling-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('upstream-runtime/Cargo.lock') }}
+          restore-keys: |
+            stirling-registry-v1-${{ runner.os }}-${{ runner.arch }}-
+      - name: Restore compiled workspace
+        id: compiled
+        if: env.STIRLING_COLD_BUILD != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: upstream-runtime/target
+          key: ${{ steps.identity.outputs.cache_prefix }}-${{ steps.identity.outputs.source_digest }}
+          restore-keys: |
+            ${{ steps.identity.outputs.cache_prefix }}-
+      - name: Compile optimized game runtime
+        working-directory: upstream-runtime
+        env:
+          STIRLING_CACHE_MATCH: ${{ steps.compiled.outputs.cache-hit }}
+          STIRLING_CACHE_KEY: ${{ steps.compiled.outputs.cache-matched-key }}
+        run: python ../ci/build_runtime.py build .
+      - name: Stage and verify single executable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item upstream-runtime/target/x86_64-pc-windows-msvc/release/darner.exe dist/StirlingPrototype.exe
+          & dist/StirlingPrototype.exe --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload single executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: StirlingPrototype-Windows-x64-Intel-NVIDIA-${{ env.STIRLING_BUILD_PROFILE }}
+          path: dist/StirlingPrototype.exe
+          if-no-files-found: error
+      - name: Save compiled workspace
+        if: success() && env.STIRLING_COLD_BUILD != 'true' && steps.compiled.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: upstream-runtime/target
+          key: ${{ steps.identity.outputs.cache_prefix }}-${{ steps.identity.outputs.source_digest }}
+      - name: Upload compilation measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-timing-${{ env.STIRLING_BUILD_PROFILE }}
+          path: |
+            upstream-runtime/target/cargo-timings/cargo-timing.html
+            upstream-runtime/target/stirling-build-report.json
+          if-no-files-found: warn
+  compatibility:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -A x64
+      - run: cmake --build build --config Release --parallel
+      - run: ctest --test-dir build -C Release --output-on-failure
+      - name: Transfer policy tests
         shell: pwsh
         run: |
           rustc +stable --edition=2024 --test runtime/stirling_policy.rs -o build/stirling-policy-tests.exe
@@ -35,9 +122,8 @@ jobs:
           ref: 75441c1b5a84ecfe1592ec11eb3f789fc47c50ec
           path: upstream-runtime
           persist-credentials: false
-      - name: Apply independent runtime integration
-        run: python runtime/overlay.py upstream-runtime
-      - name: Test experimental scheduler
+      - run: python runtime/overlay.py upstream-runtime
+      - name: Experimental scheduler tests
         working-directory: upstream-runtime
         shell: pwsh
         run: |
@@ -45,18 +131,3 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & ../build/stirling-scheduler-tests.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Build optimized game runtime
-        working-directory: upstream-runtime
-        run: cargo +stable build --release --locked -p darner --target x86_64-pc-windows-msvc
-      - name: Stage and verify single executable
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item upstream-runtime/target/x86_64-pc-windows-msvc/release/darner.exe dist/StirlingPrototype.exe
-          & dist/StirlingPrototype.exe --help
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - uses: actions/upload-artifact@v4
-        with:
-          name: StirlingPrototype-Windows-x64-Intel-NVIDIA-${{ github.ref_name }}
-          path: dist/StirlingPrototype.exe
-          if-no-files-found: error
