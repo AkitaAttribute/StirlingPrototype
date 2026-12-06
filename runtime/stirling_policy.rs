@@ -25,7 +25,7 @@ pub(crate) fn coalesced_runs(runs: &[(usize, u64, usize)]) -> impl Iterator<Item
             let Some(joined) = len.checked_add(n) else { break };
             if dst.checked_add(joined).is_none() || src.checked_add(joined as u64).is_none() { break; }
             len = joined;
-            iter.next();
+            let _ = iter.next();
         }
         Some((dst,src,len))
     })

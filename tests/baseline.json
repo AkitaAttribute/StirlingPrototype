@@ -1,0 +1,134 @@
+{
+  "schema": 1,
+  "source": "2026-12-06 playable baseline, 54m43s mixed gameplay and menus; aggregate log windows, not individual frames",
+  "commit": "c389b2f9c068a2fe2884cd5f74b4989d40b9d75c",
+  "hardware": {
+    "cpu": "Intel Core i7-11700K",
+    "gpu": "NVIDIA GeForce RTX 3090",
+    "ram_gib": 64,
+    "vram_gib": 24,
+    "windows_build": 19045,
+    "driver": "617.42.0",
+    "resolution": "2560x1440",
+    "dlss": "quality",
+    "framegen": false,
+    "gpu_upload_heaps": false
+  },
+  "metrics": {
+    "fps": {
+      "n": 626,
+      "median": 16.8,
+      "p90": 25.9,
+      "max": 60.1
+    },
+    "frame_ms": {
+      "n": 626,
+      "median": 59.4,
+      "p90": 93.8,
+      "max": 3713.7
+    },
+    "draws": {
+      "n": 626,
+      "median": 5229,
+      "p90": 8860,
+      "max": 12892
+    },
+    "copy_mb": {
+      "n": 626,
+      "median": 48.65,
+      "p90": 83.5,
+      "max": 409.4
+    },
+    "readback_mb": {
+      "n": 626,
+      "median": 1.1,
+      "p90": 1.7,
+      "max": 2.3
+    },
+    "texture_waiting": {
+      "n": 626,
+      "median": 5091,
+      "p90": 14434,
+      "max": 33855
+    },
+    "submit_ms": {
+      "n": 3092,
+      "median": 54.5,
+      "p90": 76.8,
+      "max": 311.1
+    },
+    "gpu_ms": {
+      "n": 226,
+      "median": 37.4,
+      "p90": 50.4,
+      "max": 58.1
+    },
+    "calls": {
+      "n": 3092,
+      "median": 41760,
+      "p90": 63388,
+      "max": 98293
+    },
+    "lists": {
+      "n": 226,
+      "median": 228,
+      "p90": 248,
+      "max": 269
+    },
+    "p99_ms": {
+      "n": 3087,
+      "median": 75.9523,
+      "p90": 171.8614,
+      "max": 6006.4912
+    },
+    "low_fps": {
+      "n": 3087,
+      "median": 13.1637,
+      "p90": 20.7124,
+      "max": 57.9764
+    }
+  },
+  "observations": {
+    "title_slots_requested": 1245184,
+    "host_slots": 1000000,
+    "title_slots": 606783,
+    "highest_mirrored": 606265,
+    "descriptor_overflow_reports": 0,
+    "missing_shader_reports": 1,
+    "pipeline_drop_reports": 438,
+    "pipelines_made": 3057,
+    "pipelines_loaded": 4829,
+    "memory_pressure_reports": 1,
+    "minimum_reported_pressure_physical_free_mib": 2712
+  },
+  "workloads": [
+    {
+      "name": "steady",
+      "dispatches": 5229,
+      "calls": 41760,
+      "lists": 228,
+      "upload_mib": 49,
+      "readback_kib": 1127
+    },
+    {
+      "name": "heavy",
+      "dispatches": 8860,
+      "calls": 63388,
+      "lists": 248,
+      "upload_mib": 84,
+      "readback_kib": 1741
+    },
+    {
+      "name": "streaming_burst",
+      "dispatches": 12892,
+      "calls": 98293,
+      "lists": 269,
+      "upload_mib": 410,
+      "readback_kib": 2356
+    }
+  ],
+  "notes": [
+    "Workload dimensions are independently rounded log quantiles or maxima, not simultaneous captured frames. Native synthetic dispatches substitute for observed draws; they do not model title shaders or rasterization complexity.",
+    "Source file is private; only aggregate values and sanitized metric-format fixtures are committed. MB fields use the logger's units; synthetic sizes are approximated in MiB."
+  ]
+}
