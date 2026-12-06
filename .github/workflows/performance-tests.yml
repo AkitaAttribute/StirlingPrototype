@@ -7,6 +7,9 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: performance-tests-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   portable:
     runs-on: ubuntu-latest
@@ -14,6 +17,11 @@ jobs:
       - uses: actions/checkout@v4
       - run: mkdir -p results
       - run: python -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Transfer policy tests
+        run: |
+          set -o pipefail
+          rustc --edition=2024 --test runtime/stirling_policy.rs -o policy-tests
+          ./policy-tests --nocapture | tee results/transfer-policy.txt
       - name: Observed workload correctness
         run: |
           set -o pipefail

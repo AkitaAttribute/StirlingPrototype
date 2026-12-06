@@ -62,6 +62,24 @@ mod tests {
         assert_eq!(transfer_budget(1, false, false, true, u64::MAX), 1);
     }
     #[test]
+    fn observed_transfer_bursts_and_pressure_recovery() {
+        for demand in [49, 84, 410] {
+            let requested = demand * MIB;
+            for limited in [false, true] {
+                for staging in [0, 128, 256, 512, 768, 1024, 2048] {
+                    let ordinary = transfer_budget(requested, false, false, limited, staging * MIB);
+                    let pressure = transfer_budget(requested, true, false, limited, staging * MIB);
+                    let critical = transfer_budget(requested, true, true, limited, staging * MIB);
+                    assert!(ordinary <= requested && pressure <= ordinary && critical <= pressure);
+                    assert!(critical <= 16 * MIB && pressure <= 64 * MIB);
+                    assert!(ordinary >= 16 * MIB && pressure >= 16 * MIB && critical == 16 * MIB);
+                    println!("transfer_policy demand_mib={demand} limited={limited} staging_mib={staging} ordinary_mib={} pressure_mib={} critical_mib={}",ordinary/MIB,pressure/MIB,critical/MIB);
+                }
+                assert_eq!(transfer_budget(requested, false, false, limited, 0),requested);
+            }
+        }
+    }
+    #[test]
     fn no_starvation_at_high_water() {
         assert_eq!(transfer_budget(128 * MIB, false, false, true, u64::MAX), 16 * MIB);
     }
