@@ -47,6 +47,23 @@ GPU = [
     "a_compile_put_off_for_memory_is_tried_again_not_recorded",
     "stirling_texture_queue_scaling",
     "stirling_dirty_range_scaling",
+    "stirling_state_memo_preserves_root_aliases_and_epochs",
+    "stirling_state_memo_never_drops_a_changed_setter",
+    "stirling_worker_admission_scales_and_never_strands",
+    "stirling_bounce_pool_best_fit_and_pressure",
+    "a_state_call_written_again_is_a_repeat",
+    "another_call_or_other_words_are_not",
+    "work_is_done_each_time",
+    "refresh_within_skips_covered_subranges_and_merges",
+    "the_gate_sends_only_what_clears_it",
+    "rounding_keeps_reusable_classes",
+    "concurrent_submit_asks_coalesce_without_losing_dirty_pages",
+    "concurrent_submit_and_heap_tracked_serialize_without_deadlock_or_missed_pages",
+    "fifo_epoch_snapshot_and_settle_gen_invalidation",
+    "publishing_follows_title_order_whatever_ends_first",
+    "lanes_pair_only_disjoint_neighbours_and_never_three",
+    "lazy_then_fault_then_eager_then_lazy_again",
+    "a_block_read_again_soon_gets_longer_windows_up_to_the_most",
 ]
 SHADER = [
     "a_sum_of_halves_over_the_wave_is_the_consoles_tree_bit_for_bit",
@@ -60,6 +77,8 @@ SHADER = [
     "wave64_uav_write_then_read_without_lane_reads_or_lds_orders_across_halves",
     "wave64_uav_order_negative_controls_and_divergent_safety",
     "exact64_values",
+    "one_half_lds_runs_hold",
+    "free_guards_are_exact",
 ]
 
 def run_group(root, package, features, names, output):
