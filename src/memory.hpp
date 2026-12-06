@@ -21,18 +21,25 @@ struct Statistics {
     std::uint64_t uploads = 0, readbacks = 0, upload_bytes = 0, readback_bytes = 0;
 };
 class AddressSpace {
-    std::map<Address, PageId> mappings_;
+    std::unordered_map<Address, PageId> mappings_;
+    std::unordered_map<PageId, std::size_t> references_;
 public:
     void map(Address va, PageId id) {
         if (va % page_size || mappings_.contains(va)) throw std::invalid_argument("invalid map");
-        mappings_.emplace(va, id);
+        auto [ref, fresh] = references_.try_emplace(id, 0);
+        try { mappings_.emplace(va, id); }
+        catch (...) { if (fresh) references_.erase(ref); throw; }
+        ++ref->second;
     }
     void unmap(Address va) {
-        if (va % page_size || !mappings_.erase(va)) throw std::invalid_argument("invalid unmap");
+        auto it = mappings_.find(va);
+        if (va % page_size || it == mappings_.end()) throw std::invalid_argument("invalid unmap");
+        auto ref = references_.find(it->second);
+        if (ref == references_.end() || !ref->second) throw std::logic_error("mapping index divergence");
+        if (--ref->second == 0) references_.erase(ref);
+        mappings_.erase(it);
     }
-    bool references(PageId id) const {
-        return std::any_of(mappings_.begin(), mappings_.end(), [id](auto& p){return p.second == id;});
-    }
+    bool references(PageId id) const { return references_.contains(id); }
     struct Span { PageId id; std::size_t offset, length; };
     std::vector<Span> resolve(Address va, std::size_t size) const {
         if (size && size - 1 > std::numeric_limits<Address>::max() - va)
