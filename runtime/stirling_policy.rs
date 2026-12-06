@@ -5,7 +5,7 @@ pub(crate) fn transfer_budget(requested: u64, pressure: bool, critical: bool, li
         return requested.min(16 * MIB);
     }
     let ceiling = if pressure || (limited && staging >= 1024 * MIB) { 64 * MIB } else { requested };
-    let high_water = if limited { 512 * MIB } else { 1024 * MIB };
+    let high_water = if pressure { 512 * MIB } else if limited { 1024 * MIB } else { 2048 * MIB };
     let low_water = high_water / 2;
     let floor = 16 * MIB;
     let headroom = high_water.saturating_sub(staging);
