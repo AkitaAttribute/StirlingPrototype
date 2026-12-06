@@ -53,3 +53,11 @@ The earlier build's 6.2 s total memory test included the slow reference oracle; 
 ## Independent budget contract
 
 The reproducible failure in runs 47696004937 and 47696140989 was an upstream fixed-budget assertion, not an independent correctness oracle. Both inherited prefetch tests now preserve hysteresis and test admission invariants, forward progress, non-increasing admission under staging/pressure, and recovery, rather than requiring the previous Darner byte limits. The current Stirling transfer policy is unchanged in this commit so its measured behavior remains a comparable baseline. The new synthetic backlog test reports admitted bytes and recovery steps; it assumes staging drains and does not prove real texture latency, throughput or safety. Future policy changes should be evaluated against memory headroom, queue age, time to visible resource readiness, and actual transfer timings, not agreement with upstream constants. The 16 MiB admission observed at high staging is a measurement to investigate, not a required Darner limit or proof of a game rendering failure.
+
+## Experimental renderer branch
+
+This branch retains the separate playable release build. The source regression workflow runs independently and uploads measurements only. Its memory prototype now uses indexed alias references, and the release benchmark extends to 33,855 resources. Its streaming policy uses measured headroom; the earlier testing branch's fixed staging thresholds are retained only as historical reference. The diagnostic launcher is type-checked, not packaged by the regression workflow.
+
+## Promoted baseline
+
+The former experimental-renderer is merged into main. The performance-regression-tests branch integrates the same runtime source and retains the advanced test-only workflow (including the reference-index, shader recovery and persistent pipeline cache checks). Main's automatic release workflow packages the single game executable; the regression workflow automatically runs on performance-regression-tests and is manually dispatchable on main. The testing branch does not package the production game executable, including when manually dispatching the release workflow or opening a pull request from that branch. The earlier experimental build and testing histories remain in Git.

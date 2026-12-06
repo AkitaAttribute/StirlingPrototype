@@ -40,6 +40,7 @@ GPU = [
     "card_limits_scale_with_local_vram_budget",
     "texture_prefetch_follows_commit_with_hysteresis",
     "stirling_prefetch_progress_and_recovery",
+    "stirling_pso_integrity_and_resume",
     "either_constraint_enters_pressure_and_both_must_recover",
     "concurrent_persistent_allocation_does_not_poison_estimator",
     "overlapping_compiles_with_persistent_growth_isolate_transient_spike",
@@ -58,6 +59,7 @@ SHADER = [
     "a_ballot_inside_a_wave_wide_branch_of_several_console_waves_stays_refused",
     "wave64_uav_write_then_read_without_lane_reads_or_lds_orders_across_halves",
     "wave64_uav_order_negative_controls_and_divergent_safety",
+    "exact64_values",
 ]
 
 def run_group(root, package, features, names, output):

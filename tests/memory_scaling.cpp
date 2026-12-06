@@ -74,6 +74,6 @@ int main()try{
     transfer_contract();
     for(unsigned n:{41760u,63388u,98293u})scale("fixed_resources",5091,n);
     for(unsigned n:{5091u,14434u,33855u})scale("fixed_commands",n,41760);
-    for(unsigned n:{1024u,2048u,4096u,8192u})release_scale(n);
+    for(unsigned n:{1024u,2048u,4096u,8192u,33855u})release_scale(n);
     return 0;
 }catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<"\n";return 1;}

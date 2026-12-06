@@ -35,3 +35,8 @@ add_executable(StirlingMemoryScaling tests/memory_scaling.cpp)
 target_include_directories(StirlingMemoryScaling PRIVATE src)
 target_compile_features(StirlingMemoryScaling PRIVATE cxx_std_20)
 target_compile_options(StirlingMemoryScaling PRIVATE /W4 /EHsc /permissive-)
+
+add_executable(StirlingReferenceIndex tests/reference_index.cpp)
+target_include_directories(StirlingReferenceIndex PRIVATE src)
+target_compile_features(StirlingReferenceIndex PRIVATE cxx_std_20)
+add_test(NAME reference_index COMMAND StirlingReferenceIndex)
