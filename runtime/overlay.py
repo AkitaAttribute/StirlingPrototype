@@ -106,6 +106,18 @@ fn frame_times_line(intervals: &mut Vec<f32>) {""")
         'return Err("StirlingPrototype requires a working NVIDIA D3D12 adapter".to_owned());')
     replace_once(gpu / "host.rs", 'D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)\n                    .context("D3D12CreateDevice(default adapter, FL 12_0, ID3D12Device)")?;',
         'anyhow::bail!("StirlingPrototype requires a working NVIDIA D3D12 adapter");')
+
+    # A compatibility baseline must not drive the title simulation at an uncapped 1000 Hz.
+    # Keep the normal menu, but map its old uncapped sentinel to a 60 Hz baseline.
+    replace_once(source / "apps/darner/src/play.rs", "long, default_value_t = 1000, value_parser = clap::value_parser!(u32).range(1..=1000))]", "long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(1..=1000))]")
+    replace_once(source / "apps/darner/src/play.rs", "        .unwrap_or(o.fps);\n    let reflex = match saved(\"DARNER_REFLEX\") {", "        .unwrap_or(o.fps);\n    let fps = if fps == 1000 { 60 } else { fps };\n    let reflex = match saved(\"DARNER_REFLEX\") {")
+    replace_once(source / "crates/darner-gpu/src/host/menu.rs", "values: &[(\"1000\", \"menu.value.none\"), (\"120\", \"120\"), (\"60\", \"60\"), (\"30\", \"menu.option.frame_rate_cap.30\")]", "values: &[(\"120\", \"120\"), (\"60\", \"60\"), (\"30\", \"menu.option.frame_rate_cap.30\")]")
+    replace_once(source / "apps/darner/src/play.rs", "r\"play $env:DARNER_MENU_EXE --res '1440' --dlss 'quality' --fg-type 'auto' --fps 1000\"", "r\"play $env:DARNER_MENU_EXE --res '1440' --dlss 'quality' --fg-type 'auto' --fps 60\"")
+    replace_once(source / "apps/darner/src/play.rs", "assert_eq!(get(\"DARNER_FRAME_INTERVAL_US\"), Some(\"1000\"));", "assert_eq!(get(\"DARNER_FRAME_INTERVAL_US\"), Some(\"16667\"));")
+    replace_once(source / "apps/darner/src/play.rs", "(Some(\"series-x\"), Some(\"1000\")));", "(Some(\"series-x\"), Some(\"60\")));")
+    replace_once(source / "crates/darner-gpu/src/pipeline/make.rs", "std::env::var(\"DARNER_PIPELINE_COMPUTE_WAIT_MS\").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3000);", "std::env::var(\"DARNER_PIPELINE_COMPUTE_WAIT_MS\").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8000);")
+    replace_once(source / "crates/darner-gpu/src/pipeline/make.rs", "fn compute_room(frame: u64) -> bool {\n    let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());", "fn compute_room(frame: u64) -> bool {\n    if held_room().is_some_and(|room| room < Duration::from_secs(2)) {\n        return false;\n    }\n    let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());")
+    replace_once(source / "crates/darner-gpu/src/pipeline/make.rs", "                if p.made.get().is_none() {\n                    dropped(p, frame);\n                }\n            }\n        }\n    }\n    if p.screen", "                if p.made.get().is_none() {\n                    if p.graphics.is_none() && (p.screen || p.scene_input) {\n                        tracing::warn!(target: \"stirling::render\", frame, key = %p.key, \"scene compute pipeline missing at dispatch; scene initialization may be incomplete\");\n                    }\n                    dropped(p, frame);\n                }\n            }\n        }\n    }\n    if p.screen")
     print(f"Applied Stirling runtime overlay to {actual}")
 
 if __name__ == "__main__":
