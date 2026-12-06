@@ -57,3 +57,7 @@ The reproducible failure in runs 47696004937 and 47696140989 was an upstream fix
 ## Experimental renderer branch
 
 This branch retains the separate playable release build. The source regression workflow runs independently and uploads measurements only. Its memory prototype now uses indexed alias references, and the release benchmark extends to 33,855 resources. Its streaming policy uses measured headroom; the earlier testing branch's fixed staging thresholds are retained only as historical reference. The diagnostic launcher is type-checked, not packaged by the regression workflow.
+
+## Promoted baseline
+
+The former experimental-renderer is merged into main. The performance-regression-tests branch integrates the same runtime source and retains the advanced test-only workflow (including the reference-index, shader recovery and persistent pipeline cache checks). Main's automatic release workflow packages the single game executable; the regression workflow automatically runs on performance-regression-tests and is manually dispatchable on main. The testing branch does not package the production game executable, including when manually dispatching the release workflow or opening a pull request from that branch. The earlier experimental build and testing histories remain in Git.

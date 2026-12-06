@@ -1,9 +1,9 @@
 name: Performance regression suite
 on:
   push:
-    branches: [experimental-renderer]
+    branches: [performance-regression-tests]
   pull_request:
-    branches: [experimental-renderer]
+    branches: [performance-regression-tests]
   workflow_dispatch:
 permissions:
   contents: read
