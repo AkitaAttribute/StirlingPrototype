@@ -30,3 +30,8 @@ target_compile_options(StirlingWorkloadContracts PRIVATE /W4 /EHsc /permissive-)
 add_test(NAME workload_contracts COMMAND StirlingWorkloadContracts)
 add_test(NAME native_workload_warp COMMAND StirlingWorkload --warp)
 set_tests_properties(workload_contracts native_workload_warp PROPERTIES TIMEOUT 180)
+
+add_executable(StirlingMemoryScaling tests/memory_scaling.cpp)
+target_include_directories(StirlingMemoryScaling PRIVATE src)
+target_compile_features(StirlingMemoryScaling PRIVATE cxx_std_20)
+target_compile_options(StirlingMemoryScaling PRIVATE /W4 /EHsc /permissive-)

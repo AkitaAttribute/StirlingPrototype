@@ -45,8 +45,9 @@ void main(uint i:SV_GroupIndex) {
 )";
 struct Handle { HANDLE value=CreateEventW(nullptr,FALSE,FALSE,nullptr); ~Handle(){if(value)CloseHandle(value);} };
 int main(int argc,char** argv) try {
-    const bool warp=argc==2 && std::string(argv[1])=="--warp";
-    if(argc!=1&&!warp) throw std::runtime_error("usage: StirlingWorkload [--warp]");
+    const bool full_warp=argc==2 && std::string(argv[1])=="--warp-full";
+    const bool warp=full_warp || (argc==2 && std::string(argv[1])=="--warp");
+    if(argc!=1&&!warp) throw std::runtime_error("usage: StirlingWorkload [--warp|--warp-full]");
     ComPtr<IDXGIFactory4> factory;check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)),"factory");
     ComPtr<IDXGIAdapter1> adapter;
     if(warp) check(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter)),"WARP adapter");
@@ -89,7 +90,7 @@ int main(int argc,char** argv) try {
     ComPtr<ID3D12PipelineState> pso;check(d->CreateComputePipelineState(&pd,IID_PPV_ARGS(&pso)),"pipeline");
     std::cout<<"compile_ms="<<ms(began,compiled)<<" pso_ms="<<ms(compiled,Clock::now())<<"\n";
     for(auto w:workloads) {
-        if(warp){w.jobs=64;w.calls=512;w.lists=8;w.upload_mib=2;w.readback_kib=64;}
+        if(warp&&!full_warp){w.jobs=64;w.calls=512;w.lists=8;w.upload_mib=2;w.readback_kib=64;}
         UINT64 upload_bytes=UINT64(w.upload_mib)*1024*1024, read_bytes=UINT64(w.readback_kib)*1024;
         auto upload=buffer(d.Get(),upload_bytes,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);
         auto source=buffer(d.Get(),upload_bytes,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COPY_DEST);
@@ -99,12 +100,12 @@ int main(int argc,char** argv) try {
         auto input=static_cast<UINT*>(mapped);
         for(UINT64 i=0;i<upload_bytes/4;++i)input[i]=static_cast<UINT>(i%251);
         upload->Unmap(0,nullptr);
-        D3D12_DESCRIPTOR_HEAP_DESC hd{};hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;hd.NumDescriptors=warp?128:1000000;hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        D3D12_DESCRIPTOR_HEAP_DESC hd{};hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;hd.NumDescriptors=warp&&!full_warp?128:1000000;hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         ComPtr<ID3D12DescriptorHeap> heap;check(d->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&heap)),"descriptor heap");
         UINT increment=d->GetDescriptorHandleIncrementSize(hd.Type);
         auto cpu=[&](UINT i){auto h=heap->GetCPUDescriptorHandleForHeapStart();h.ptr+=SIZE_T(i)*increment;return h;};
         auto gpu=[&](UINT i){auto h=heap->GetGPUDescriptorHandleForHeapStart();h.ptr+=UINT64(i)*increment;return h;};
-        const UINT slots[3]={0,warp?62u:606265u,warp?124u:737853u};
+        const UINT slots[3]={0,warp&&!full_warp?62u:606265u,warp&&!full_warp?124u:737853u};
         D3D12_SHADER_RESOURCE_VIEW_DESC srv{};srv.Format=DXGI_FORMAT_R32_TYPELESS;srv.ViewDimension=D3D12_SRV_DIMENSION_BUFFER;srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;srv.Buffer.NumElements=static_cast<UINT>(upload_bytes/4);srv.Buffer.Flags=D3D12_BUFFER_SRV_FLAG_RAW;
         D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};uav.Format=DXGI_FORMAT_R32_TYPELESS;uav.ViewDimension=D3D12_UAV_DIMENSION_BUFFER;uav.Buffer.NumElements=w.jobs;uav.Buffer.Flags=D3D12_BUFFER_UAV_FLAG_RAW;
         for(auto i:slots){d->CreateShaderResourceView(source.Get(),&srv,cpu(i));d->CreateUnorderedAccessView(result.Get(),nullptr,&uav,cpu(i+1));}
@@ -116,7 +117,12 @@ int main(int argc,char** argv) try {
             check(d->CreateCommandList(0,qdesc.Type,alloc[i].Get(),nullptr,IID_PPV_ARGS(&lists[i])),"list");
             check(lists[i]->Close(),"close initial");submit.push_back(lists[i].Get());
         }
-        for(UINT iteration=0;iteration<(warp?2u:6u);++iteration) {
+        for(UINT iteration=0;iteration<(warp&&!full_warp?2u:6u);++iteration) {
+            // Change every dispatch input each iteration to catch stale copies or replay.
+            check(upload->Map(0,&none,&mapped),"map upload iteration");
+            input=static_cast<UINT*>(mapped);
+            for(UINT64 i=0;i<std::max<UINT64>(UINT64(w.jobs)*64,read_bytes/4);++i)input[i]=static_cast<UINT>((i+iteration*13)%251);
+            upload->Unmap(0,nullptr);
             auto t0=Clock::now();
             UINT dispatches=0,state_calls=0;
             for(UINT i=0;i<w.lists;++i){
@@ -125,7 +131,10 @@ int main(int argc,char** argv) try {
                     if(gpu_clock)l->EndQuery(query.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0);
                     if(iteration)transition(l,source.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COPY_DEST);
                     if(iteration)transition(l,result.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                    l->CopyBufferRegion(source.Get(),0,upload.Get(),0,upload_bytes);
+                    // Alternate bulk and fragmented copies of the exact same byte count.
+                    const UINT64 chunk=(iteration%2)?65536ull:upload_bytes;
+                    for(UINT64 at=0;at<upload_bytes;at+=chunk)
+                        l->CopyBufferRegion(source.Get(),at,upload.Get(),at,std::min(chunk,upload_bytes-at));
                     transition(l,source.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 }
                 ID3D12DescriptorHeap* heaps[]={heap.Get()};l->SetDescriptorHeaps(1,heaps);
@@ -154,11 +163,11 @@ int main(int argc,char** argv) try {
             auto t3=Clock::now();check(d->GetDeviceRemovedReason(),"device removed");
             D3D12_RANGE range{0,static_cast<SIZE_T>(read_bytes+UINT64(w.jobs)*4)};
             check(readback->Map(0,&range,&mapped),"readback map");auto actual=static_cast<const UINT*>(mapped);
-            for(UINT j=0;j<w.jobs;++j){UINT expected=0;for(UINT k=0;k<64;++k)expected+=(j*64+k)%251;expect(actual[j]==expected,"wave64 reduction / descriptor / ordering mismatch");}
-            for(UINT64 k=0;k<read_bytes/4;++k)expect(actual[w.jobs+k]==k%251,"upload/readback data mismatch");
+            for(UINT j=0;j<w.jobs;++j){UINT expected=0;for(UINT k=0;k<64;++k)expected+=(j*64+k+iteration*13)%251;expect(actual[j]==expected,"wave64 reduction / descriptor / ordering mismatch");}
+            for(UINT64 k=0;k<read_bytes/4;++k)expect(actual[w.jobs+k]==(k+iteration*13)%251,"upload/readback data mismatch");
             readback->Unmap(0,&none);double gpu_ms=-1;
             if(gpu_clock){D3D12_RANGE tr{0,16};check(timestamps->Map(0,&tr,&mapped),"timestamp map");auto ticks=static_cast<UINT64*>(mapped);expect(ticks[1]>=ticks[0],"timestamp order");gpu_ms=double(ticks[1]-ticks[0])*1000.0/double(frequency);timestamps->Unmap(0,&none);}
-            std::cout<<"scenario="<<w.name<<" iteration="<<iteration<<" warmup="<<(iteration==0)<<" jobs="<<dispatches<<" state_calls="<<state_calls<<" lists="<<w.lists<<" upload_bytes="<<upload_bytes<<" readback_bytes="<<read_bytes<<" record_ms="<<ms(t0,t1)<<" submit_ms="<<ms(t1,t2)<<" fence_ms="<<ms(t2,t3)<<" elapsed_ms="<<ms(t0,t3)<<" gpu_ms="<<gpu_ms<<" correctness=PASS\n";
+            std::cout<<"scenario="<<w.name<<" iteration="<<iteration<<" copy_mode="<<(iteration%2?"fragmented":"bulk")<<" copy_calls="<<((iteration%2)?(upload_bytes+65535)/65536:1)<<" warmup="<<(iteration<2)<<" jobs="<<dispatches<<" state_calls="<<state_calls<<" lists="<<w.lists<<" upload_bytes="<<upload_bytes<<" readback_bytes="<<read_bytes<<" record_ms="<<ms(t0,t1)<<" submit_ms="<<ms(t1,t2)<<" fence_ms="<<ms(t2,t3)<<" elapsed_ms="<<ms(t0,t3)<<" gpu_ms="<<gpu_ms<<" correctness=PASS\n";
         }
     }
     return 0;

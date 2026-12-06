@@ -12,28 +12,69 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - run: mkdir -p results
       - run: python -m unittest discover -s tests -p 'test_*.py' -v
-      - run: g++ -O2 -std=c++20 -Wall -Wextra -I src tests/workload_contracts.cpp -o workload-contracts && ./workload-contracts
+      - name: Observed workload correctness
+        run: |
+          set -o pipefail
+          g++ -O2 -std=c++20 -Wall -Wextra -I src tests/workload_contracts.cpp -o workload-contracts
+          ./workload-contracts | tee results/contracts.txt
+      - name: Isolated memory operation scaling
+        run: |
+          set -o pipefail
+          g++ -O2 -std=c++20 -Wall -Wextra -I src tests/memory_scaling.cpp -o memory-scaling
+          ./memory-scaling | tee results/memory-scaling.txt
+          python tests/bench_report.py results/memory-scaling.txt --output results/memory-scaling.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: portable-measurements
+          path: results/
   windows:
     runs-on: windows-2022
-    timeout-minutes: 45
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - run: cmake -S . -B build -A x64
-      - run: cmake --build build --config Release --parallel
-      - run: ctest --test-dir build -C Release --output-on-failure
+      - name: Compile test harnesses only
+        run: cmake --build build --config Release --parallel --target StirlingPrototype StirlingWorkload StirlingWorkloadContracts StirlingMemoryScaling
+      - name: Correctness and small WARP tests
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force results | Out-Null
+          ctest --test-dir build -C Release --verbose | Tee-Object results/ctest.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Full-scale software D3D12 workload
+        shell: pwsh
+        run: |
+          & build/Release/StirlingWorkload.exe --warp-full | Tee-Object results/warp-full.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/bench_report.py results/warp-full.txt --output results/warp-full.json >> $env:GITHUB_STEP_SUMMARY
+      - name: Isolated memory scaling
+        if: always()
+        shell: pwsh
+        run: |
+          & build/Release/StirlingMemoryScaling.exe | Tee-Object results/memory-scaling.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/bench_report.py results/memory-scaling.txt --output results/memory-scaling.json >> $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: StirlingPerformanceTests
-          path: |
-            build/Release/StirlingWorkload.exe
-            build/Release/StirlingWorkloadContracts.exe
-            tests/baseline.json
-            tests/log_report.py
-          if-no-files-found: error
+          name: windows-measurements
+          path: results/
   runtime-regressions:
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [gpu, shader]
     runs-on: windows-2022
-    timeout-minutes: 90
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -44,24 +85,48 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
       - run: python runtime/overlay.py upstream-runtime
+      - run: python tests/inject_runtime_benchmarks.py upstream-runtime
       - name: Live runtime component tests
-        run: python tests/runtime_tests.py upstream-runtime
+        run: python tests/runtime_tests.py upstream-runtime --group ${{ matrix.group }} --output results/runtime
       - name: Runtime capture/replay integration test
-        working-directory: upstream-runtime
-        run: cargo +stable test --release --locked --target x86_64-pc-windows-msvc -p darner-gpu --features diagnostics --test replay -- --nocapture
-      - name: Build capture and replay diagnostic executable
-        working-directory: upstream-runtime
-        run: cargo +stable build --release --locked --target x86_64-pc-windows-msvc -p darner --features diagnostics
-      - name: Stage offline diagnostic tools
+        if: always() && matrix.group == 'gpu'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force diagnostics | Out-Null
-          Copy-Item upstream-runtime/target/x86_64-pc-windows-msvc/release/darner.exe diagnostics/StirlingCapture.exe
-          & diagnostics/StirlingCapture.exe replay --help
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Copy-Item tests/replay_compare.py,tests/runtime_tests.py,docs/performance-tests.md diagnostics/
+          New-Item -ItemType Directory -Force results | Out-Null
+          Push-Location upstream-runtime
+          try {
+            cargo +stable test --release --locked --target x86_64-pc-windows-msvc -p darner-gpu --features diagnostics --test replay -- --nocapture 2>&1 | Tee-Object ../results/replay.txt
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
+      - name: Report live benchmark measurements
+        if: always() && matrix.group == 'gpu'
+        shell: pwsh
+        run: |
+          $logs = @("results/runtime/stirling_texture_queue_scaling.txt", "results/runtime/stirling_dirty_range_scaling.txt")
+          if (($logs | Where-Object { Test-Path $_ }).Count -eq 2) {
+            python tests/bench_report.py @logs --output results/runtime-bench.json >> $env:GITHUB_STEP_SUMMARY
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: StirlingCaptureReplay
-          path: diagnostics/
-          if-no-files-found: error
+          name: runtime-${{ matrix.group }}-measurements
+          path: results/
+  source-check:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: tyr0nsur/Darner
+          ref: 75441c1b5a84ecfe1592ec11eb3f789fc47c50ec
+          path: upstream-runtime
+          persist-credentials: false
+      - run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+      - run: python runtime/overlay.py upstream-runtime
+      - name: Type-check diagnostic launcher, no game executable
+        working-directory: upstream-runtime
+        run: cargo +stable check --locked --target x86_64-pc-windows-msvc -p darner --features diagnostics

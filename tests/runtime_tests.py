@@ -2,6 +2,8 @@
 import argparse
 import json
 import subprocess
+import os
+import time
 from pathlib import Path
 
 GPU = [
@@ -27,6 +29,22 @@ GPU = [
     "pipelines_left_out_are_counted_and_never_queued",
     "a_capped_draw_waits_once_then_drops",
     "a_pipeline_a_frame_waits_on_goes_first",
+    "push_dirty_runs_coalesces_adjacent_and_overlapping_ranges",
+    "a_range_stays_closed_until_every_flight_that_declared_it_is_done",
+    "two_flights_overlapping_ranges_and_a_cpu_write_in_between",
+    "take_batches_dirty_runs_for_whole_and_diff_paths",
+    "a_range_taken_again_without_a_title_write_keeps_what_shaders_left",
+    "a_word_the_title_sets_again_goes_up_although_another_range_was_taken_since",
+    "quarantine_waits_for_both_frames_and_gpu_submissions",
+    "exact_concurrent_misses_return_the_same_shadow_and_pool_losers",
+    "card_limits_scale_with_local_vram_budget",
+    "texture_prefetch_follows_commit_with_hysteresis",
+    "either_constraint_enters_pressure_and_both_must_recover",
+    "concurrent_persistent_allocation_does_not_poison_estimator",
+    "overlapping_compiles_with_persistent_growth_isolate_transient_spike",
+    "a_compile_put_off_for_memory_is_tried_again_not_recorded",
+    "stirling_texture_queue_scaling",
+    "stirling_dirty_range_scaling",
 ]
 SHADER = [
     "a_sum_of_halves_over_the_wave_is_the_consoles_tree_bit_for_bit",
@@ -40,44 +58,90 @@ SHADER = [
     "wave64_uav_write_then_read_without_lane_reads_or_lds_orders_across_halves",
     "wave64_uav_order_negative_controls_and_divergent_safety",
 ]
-def checked(cmd, cwd, **kw):
-    return subprocess.run(cmd, cwd=cwd, check=True, text=True, **kw)
 
-def run_group(root, package, features, names):
-    command = ["cargo", "+stable", "test", "--release", "--locked", "--target",
-               "x86_64-pc-windows-msvc", "-p", package, "--features", features, "--lib",
-               "--no-run", "--message-format=json"]
-    result = checked(command, root, stdout=subprocess.PIPE)
+def run_group(root, package, features, names, output):
+    env = os.environ.copy()
+    env.update(CARGO_PROFILE_RELEASE_LTO="false", CARGO_PROFILE_RELEASE_CODEGEN_UNITS="16",
+               CARGO_PROFILE_RELEASE_DEBUG="0", CARGO_PROFILE_RELEASE_OPT_LEVEL="2",
+               CARGO_BUILD_JOBS="2")
+    report = {"package": package, "profile": "release-opt2-no-lto", "tests": []}
+    output.mkdir(parents=True, exist_ok=True)
+    def save():
+        (output / "summary.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    save()
+    cmd = ["cargo", "+stable", "test", "--release", "--locked", "--target",
+           "x86_64-pc-windows-msvc", "-p", package, "--features", features, "--lib",
+           "--no-run", "--message-format=json"]
+    start = time.perf_counter()
+    result = subprocess.run(cmd, cwd=root, text=True, stdout=subprocess.PIPE, env=env)
+    report["compile_seconds"] = time.perf_counter() - start
+    report["compile_exit"] = result.returncode
+    save()
+    (output / "compiler.jsonl").write_text(result.stdout, encoding="utf-8")
     executables = []
     for line in result.stdout.splitlines():
         try:
             data = json.loads(line)
         except ValueError:
             continue
+        if data.get("reason") == "compiler-message" and result.returncode:
+            print(data.get("message", {}).get("rendered") or "", flush=True)
         if (data.get("reason") == "compiler-artifact" and data.get("executable")
                 and data.get("profile", {}).get("test")
                 and data.get("target", {}).get("name") == package.replace("-", "_")):
             executables.append(data["executable"])
+    result.check_returncode()
     if len(executables) != 1:
-        raise RuntimeError(f"Expected one {package} test executable, got {executables}")
-    exe = str(Path(executables[0]).resolve())
-    listed = checked([exe, "--list"], root, stdout=subprocess.PIPE).stdout
+        raise RuntimeError(f"Expected one {package} test target, got {executables}")
+    exe = str((root / executables[0]).resolve())
+    listed = subprocess.run([exe, "--list"], cwd=root, check=True, text=True,
+                            stdout=subprocess.PIPE).stdout
     tests = [line.removesuffix(": test") for line in listed.splitlines() if line.endswith(": test")]
+    (output / "available-tests.txt").write_text(listed, encoding="utf-8")
     for name in names:
         matches = [t for t in tests if t.rsplit("::",1)[-1] == name]
         if len(matches) != 1:
-            raise RuntimeError(f"{package}: expected exactly one test named {name}, got {matches}")
-        output = checked([exe, matches[0], "--exact", "--nocapture", "--test-threads=1"], root,
-                         stdout=subprocess.PIPE).stdout
-        print(output, flush=True)
-        if "1 passed; 0 failed" not in output:
-            raise RuntimeError(f"{matches[0]} did not pass one test")
-    print(f"{package}: {len(names)} selected tests passed", flush=True)
+            report["tests"].append({"name": name, "status": "MISSING", "matches": matches})
+            save()
+            continue
+        start = time.perf_counter()
+        try:
+            p = subprocess.run([exe, matches[0], "--exact", "--nocapture", "--test-threads=1"],
+                               cwd=root, text=True, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, timeout=180)
+            log = p.stdout
+            status = "PASS" if p.returncode == 0 and "1 passed; 0 failed" in log else "FAIL"
+            if status == "PASS" and any(s in log.lower() for s in
+                    ("skipped", "no host gpu", "no host descriptor", "no d3d12 device")):
+                status = "SKIP_REPORTED"
+            # These upstream tests can return early without printing when no host exists.
+            if status == "PASS" and name in (
+                    "remapped_memory_makes_its_texture_slots_due",
+                    "dynamic_slots_are_held_until_released",
+                    "dynamic_slots_are_given_back_only_to_the_heap_that_took_them",
+                    "releasing_dynamic_slots_removes_only_their_resource_owners"):
+                status = "HOST_DEPENDENT_UNVERIFIED"
+        except subprocess.TimeoutExpired as e:
+            log = (e.stdout or b"")
+            if isinstance(log, bytes):
+                log = log.decode(errors="replace")
+            status = "TIMEOUT"
+        (output / (name + ".txt")).write_text(log, encoding="utf-8")
+        print(f"{package}::{name}: {status}\n{log}", flush=True)
+        report["tests"].append({"name": name, "status": status,
+                                "wall_seconds": time.perf_counter()-start})
+        save()
+    counts = {s: sum(t["status"] == s for t in report["tests"])
+              for s in ("PASS","FAIL","MISSING","TIMEOUT","SKIP_REPORTED","HOST_DEPENDENT_UNVERIFIED")}
+    print(f"{package}: {counts}", flush=True)
+    if counts["FAIL"] or counts["MISSING"] or counts["TIMEOUT"]:
+        raise SystemExit(1)
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("runtime", type=Path)
+    p.add_argument("--group", choices=["gpu","shader"], required=True)
+    p.add_argument("--output", type=Path, required=True)
     args = p.parse_args()
-    root = args.runtime.resolve()
-    run_group(root, "darner-gpu", "diagnostics", GPU)
-    run_group(root, "darner-shader", "host", SHADER)
+    package, features, names = ("darner-gpu","diagnostics",GPU) if args.group == "gpu" else ("darner-shader","host",SHADER)
+    run_group(args.runtime.resolve(),package,features,names,args.output.resolve())
