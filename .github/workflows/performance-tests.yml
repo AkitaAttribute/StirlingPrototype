@@ -1,7 +1,7 @@
 name: Performance regression suite
 on:
   push:
-    branches: [performance-regression-tests]
+    branches: [performance-regression-tests, aggressive-performance-v2]
   pull_request:
     branches: [performance-regression-tests]
   workflow_dispatch:
@@ -22,6 +22,11 @@ jobs:
           set -o pipefail
           rustc --edition=2024 --test runtime/stirling_policy.rs -o policy-tests
           ./policy-tests --nocapture | tee results/transfer-policy.txt
+      - name: Aggressive performance policy tests
+        run: |
+          set -o pipefail
+          rustc --edition=2024 --test runtime/stirling_perf.rs -o perf-policy-tests
+          ./perf-policy-tests --nocapture | tee results/aggressive-policy.txt
       - name: Reference index correctness
         run: g++ -O2 -std=c++20 -I src tests/reference_index.cpp -o reference-index && ./reference-index
       - name: Observed workload correctness
