@@ -39,6 +39,7 @@ GPU = [
     "exact_concurrent_misses_return_the_same_shadow_and_pool_losers",
     "card_limits_scale_with_local_vram_budget",
     "texture_prefetch_follows_commit_with_hysteresis",
+    "stirling_prefetch_progress_and_recovery",
     "either_constraint_enters_pressure_and_both_must_recover",
     "concurrent_persistent_allocation_does_not_poison_estimator",
     "overlapping_compiles_with_persistent_growth_isolate_transient_spike",

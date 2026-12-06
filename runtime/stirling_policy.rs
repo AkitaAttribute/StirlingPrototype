@@ -80,6 +80,35 @@ mod tests {
         }
     }
     #[test]
+    fn streaming_backlog_drains_after_pressure_recovery() {
+        // Synthetic byte backlog, not a measured gameplay frame trace.
+        for limited in [false, true] {
+            for demand in [49u64, 84, 410] {
+                let initial = demand * MIB * 8;
+                let mut backlog = initial;
+                let mut admitted = 0;
+                for _ in 0..4 {
+                    let n = transfer_budget(backlog, true, false, limited, 1024 * MIB);
+                    assert!(n > 0 && n <= backlog);
+                    backlog -= n;
+                    admitted += n;
+                }
+                let pressure_admitted = admitted;
+                let mut frames = 0;
+                while backlog > 0 {
+                    let n = transfer_budget(backlog, false, false, limited, 0);
+                    assert!(n > 0 && n <= backlog);
+                    backlog -= n;
+                    admitted += n;
+                    frames += 1;
+                    assert!(frames <= 8, "streaming recovery stalls");
+                }
+                assert_eq!(admitted, initial);
+                println!("streaming_backlog demand_mib={demand} limited={limited} pressure_admitted_mib={} recovery_steps={frames} total_mib={}",pressure_admitted/MIB,initial/MIB);
+            }
+        }
+    }
+    #[test]
     fn no_starvation_at_high_water() {
         assert_eq!(transfer_budget(128 * MIB, false, false, true, u64::MAX), 16 * MIB);
     }
