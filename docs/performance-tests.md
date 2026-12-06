@@ -23,3 +23,19 @@ Only use --same-route for a comparable session (identical route, game settings, 
 ## Integration direction
 
 Keep these tests independent of the candidate runtime. When integrating into experimental-renderer, test both revisions on the same physical machine and add resource identity, lifetime, fence and shader-output traces captured from the live backend. Until then, treat the native benchmark as a hardware ceiling/reference and the log comparator as post-run evidence, not a substitute for gameplay. The build workflow remains separate from the game release.
+
+## Live runtime tests and repeatable real frames
+
+The runtime-regressions CI job builds the actual patched runtime's test binaries and requires exactly one result for each of 32 named tests, covering dynamic descriptor lifetime and fragmentation, remap history and concurrent texture writes, upload epochs, pipeline budgets/deferrals and wave64 lowering/negative controls. It also invokes the runtime's existing frame capture/replay integration test (this upstream test can skip if a compatible physical adapter is unavailable).
+
+The separate StirlingCaptureReplay artifact enables the existing local F6 recorder in its diagnostics-only build. Launch StirlingCapture.exe beside the title executable, reach a representative location, then press F6 once; wait until capture completion is logged. It records one host graphics frame into stirling-captures/capture-N beside the executable. Keep captures private and local: they may contain many GB of game resources and screenshots. Recording may increase memory usage and pause gameplay; it is not suitable for live performance measurement. Do not use this executable as a normal play build. A different executable path or shader translator may require cache preparation. Capture at least a menu, prologue scene, model/texture failure, and dense streaming scene on separate runs. Keep the completed capture and notes; no game launch is necessary for later host-side replay.
+
+Run the diagnostics binary alone:
+```
+StirlingCapture.exe replay C:\local\capture-0 --loops 6 --timing detailed
+```
+For two builds, use:
+```
+python replay_compare.py baseline\StirlingCapture.exe candidate\StirlingCapture.exe C:\local\capture-0 C:\local\comparison
+```
+The comparator checks warm-loop GPU medians (5% tolerance), picture fidelity relative to the recorded picture (35 dB floor and 1 dB allowed decline), and emits both replay images and text locally. A non-failing report is REVIEW, not PASS: inspect recorder omissions and the actual images; exact agreement with a flawed baseline does not prove correctness. For translator changes, use the candidate diagnostic executable's replay --retranslate mode on the local capture and pass the resulting shader folder as --candidate-shaders. Ordinary replay uses recorded host commands and DXIL; it does not exercise the title's live CPU submission translation, resource ownership or new descriptor mappings. Retain the log comparator and independent tests for those paths. The full captured gameplay frame is required for this tier; none was present in the original aggregate log.

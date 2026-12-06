@@ -31,3 +31,37 @@ jobs:
             tests/baseline.json
             tests/log_report.py
           if-no-files-found: error
+  runtime-regressions:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: tyr0nsur/Darner
+          ref: 75441c1b5a84ecfe1592ec11eb3f789fc47c50ec
+          path: upstream-runtime
+          persist-credentials: false
+      - run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+      - run: python runtime/overlay.py upstream-runtime
+      - name: Live runtime component tests
+        run: python tests/runtime_tests.py upstream-runtime
+      - name: Runtime capture/replay integration test
+        working-directory: upstream-runtime
+        run: cargo +stable test --release --locked --target x86_64-pc-windows-msvc -p darner-gpu --features diagnostics --test replay -- --nocapture
+      - name: Build capture and replay diagnostic executable
+        working-directory: upstream-runtime
+        run: cargo +stable build --release --locked --target x86_64-pc-windows-msvc -p darner --features diagnostics
+      - name: Stage offline diagnostic tools
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force diagnostics | Out-Null
+          Copy-Item upstream-runtime/target/x86_64-pc-windows-msvc/release/darner.exe diagnostics/StirlingCapture.exe
+          & diagnostics/StirlingCapture.exe replay --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item tests/replay_compare.py,tests/runtime_tests.py,docs/performance-tests.md diagnostics/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: StirlingCaptureReplay
+          path: diagnostics/
+          if-no-files-found: error
