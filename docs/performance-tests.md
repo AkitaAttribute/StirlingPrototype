@@ -1,0 +1,25 @@
+# Performance regression tests
+
+Branch base: playable main commit c389b2f9c068a2fe2884cd5f74b4989d40b9d75c. No production rendering defaults are changed. No game assets, save files, user paths, raw logs or proprietary shader binaries are published.
+
+## Three levels of evidence
+
+1. **Observed log baseline**: baseline.json contains exact aggregate window statistics from the December 6, 2026 run. The prior summary reported approximate CPU/GPU medians; the reproducible extraction gives 54.5 ms submission and 37.4 ms title-list GPU time over distinct windows. Do not add them to estimate total frame time. The observed run had 438 missing-pipeline reports, one rejected shader, and a declared descriptor heap larger than the host, but no logged descriptor overflow requests. Timeouts and missing shader reports are not proof of visible corruption.
+2. **Independent correctness and scale**: workload_contracts.cpp exercises actual OwnedMemory / ReferenceMemory and Scheduler implementations, including remapped aliases, partial writes, cross-side visibility, stale readback, GPU-only updates, and a 256-frame ordered transfer/compute/readback chain. Scenario dimensions correspond to independently observed median, p90 and maximum counts; they are not exact frame captures.
+3. **Native D3D12 GPU workload**: native_workload.cpp creates a real hardware D3D12 device on Intel/NVIDIA, runs synthetic 64-thread reductions with a CPU oracle, samples descriptor indices close to the measured title heap ceiling and the experimental ceiling, submits hundreds of command lists, copies 49–410 MiB per synthetic frame, verifies readback bytes and records CPU recording, submission, fence and GPU timestamps. Six repetitions (first warm-up) per scenario. CI uses a smaller WARP run for correctness only. It cannot measure RTX 3090 performance.
+
+## Running
+
+Download the StirlingPerformanceTests Actions artifact, extract and run StirlingWorkload.exe from a terminal to retain its output. The game need not be running or installed. It allocates under 1 GiB of GPU resources per scenario plus driver/heap overhead; close other GPU-heavy applications. Run baseline and candidate on identical OS/driver and hardware. A synthetic dispatch is not a title draw; the workload measures CPU/D3D12 and GPU transfer pressure, not an FPS prediction.
+
+Run StirlingWorkloadContracts.exe for the independent memory/queue stress tests. Python 3 standard library only:
+```
+python tests/log_report.py path/to/stirling.log --output result.json
+python tests/log_report.py path/to/stirling.log --same-route --gate
+python -m unittest discover -s tests -p "test_*.py" -v
+```
+Only use --same-route for a comparable session (identical route, game settings, hardware, cache state, duration). Timing regression allowance 5%, minimum coverage half baseline windows. These are provisional engineering tolerances, not proven statistical significance. Gate on reported correctness failures separately from timing. Missing metrics cannot satisfy timing checks. WARP cannot provide hardware performance calibration. The raw log parser is not a command trace; it does not reconstruct game draw order or shader IR. Native synthetic compute tests exercise ordinary D3D12, not the live Darner shader translator or its descriptor virtualization. A next-stage capture/replay at the live API boundary is necessary to isolate actual model/shader failures without gameplay.
+
+## Integration direction
+
+Keep these tests independent of the candidate runtime. When integrating into experimental-renderer, test both revisions on the same physical machine and add resource identity, lifetime, fence and shader-output traces captured from the live backend. Until then, treat the native benchmark as a hardware ceiling/reference and the log comparator as post-run evidence, not a substitute for gameplay. The build workflow remains separate from the game release.

@@ -1,0 +1,33 @@
+name: Performance regression suite
+on:
+  push:
+    branches: [performance-regression-tests]
+  pull_request:
+    branches: [performance-regression-tests]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python -m unittest discover -s tests -p 'test_*.py' -v
+      - run: g++ -O2 -std=c++20 -Wall -Wextra -I src tests/workload_contracts.cpp -o workload-contracts && ./workload-contracts
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -A x64
+      - run: cmake --build build --config Release --parallel
+      - run: ctest --test-dir build -C Release --output-on-failure
+      - uses: actions/upload-artifact@v4
+        with:
+          name: StirlingPerformanceTests
+          path: |
+            build/Release/StirlingWorkload.exe
+            build/Release/StirlingWorkloadContracts.exe
+            tests/baseline.json
+            tests/log_report.py
+          if-no-files-found: error
