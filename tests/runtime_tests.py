@@ -77,6 +77,7 @@ SHADER = [
     "wave64_uav_write_then_read_without_lane_reads_or_lds_orders_across_halves",
     "wave64_uav_order_negative_controls_and_divergent_safety",
     "exact64_values",
+    "stirling_optional_proof_budget_exhaustion_is_conservative",
     "one_half_lds_runs_hold",
     "free_guards_are_exact",
 ]
