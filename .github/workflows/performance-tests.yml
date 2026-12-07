@@ -22,6 +22,18 @@ jobs:
           set -o pipefail
           rustc --edition=2024 --test runtime/stirling_policy.rs -o policy-tests
           ./policy-tests --nocapture | tee results/transfer-policy.txt
+      - name: Aggressive performance policy tests
+        run: |
+          set -o pipefail
+          rustc --edition=2024 --test runtime/stirling_perf.rs -o perf-policy-tests
+          ./perf-policy-tests --nocapture | tee results/aggressive-policy.txt
+      - name: Independent live memory, descriptor and renderer contracts
+        run: |
+          set -euo pipefail
+          for module in stirling_memory stirling_descriptors stirling_renderer stirling_arch stirling_coherence; do
+            rustc --edition=2024 -O --test runtime/$module.rs -o "$module-tests"
+            "./$module-tests" --nocapture --test-threads=1 | tee "results/$module.txt"
+          done
       - name: Reference index correctness
         run: g++ -O2 -std=c++20 -I src tests/reference_index.cpp -o reference-index && ./reference-index
       - name: Observed workload correctness
@@ -84,6 +96,8 @@ jobs:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       CARGO_PROFILE_RELEASE_DEBUG: "0"
       CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+      CARGO_PROFILE_RELEASE_INCREMENTAL: "true"
+      CARGO_INCREMENTAL: "1"
       CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v4
@@ -96,6 +110,33 @@ jobs:
       - run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
       - run: python runtime/overlay.py upstream-runtime
       - run: python tests/inject_runtime_benchmarks.py upstream-runtime
+      - name: Verify cache logic
+        run: python -m unittest discover -s ci -p 'test_*.py' -v
+      - name: Identify regression compilation cache
+        id: identity
+        run: python ci/cache_regression.py identify upstream-runtime ${{ matrix.group }}
+      - name: Restore downloaded Rust dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+          key: stirling-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('upstream-runtime/Cargo.lock') }}
+          restore-keys: |
+            stirling-registry-v1-${{ runner.os }}-${{ runner.arch }}-
+      - name: Restore compiled regression workspace
+        id: compiled
+        uses: actions/cache/restore@v4
+        with:
+          path: upstream-runtime/target
+          key: ${{ steps.identity.outputs.cache_prefix }}-${{ steps.identity.outputs.source_digest }}
+          restore-keys: |
+            ${{ steps.identity.outputs.cache_prefix }}-
+      - name: Restore verified source timestamps
+        run: python ci/cache_regression.py prepare upstream-runtime ${{ matrix.group }}
       - name: Live runtime component tests
         run: python tests/runtime_tests.py upstream-runtime --group ${{ matrix.group }} --output results/runtime
       - name: Runtime capture/replay integration test
@@ -117,6 +158,15 @@ jobs:
             python tests/bench_report.py @logs --output results/runtime-bench.json >> $env:GITHUB_STEP_SUMMARY
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+      - name: Record stable compiled source timestamps
+        if: success()
+        run: python ci/cache_regression.py record upstream-runtime ${{ matrix.group }}
+      - name: Save compiled regression workspace
+        if: success() && steps.compiled.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: upstream-runtime/target
+          key: ${{ steps.identity.outputs.cache_prefix }}-${{ steps.identity.outputs.source_digest }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -137,6 +187,42 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
       - run: python runtime/overlay.py upstream-runtime
+      - name: Verify cache logic
+        run: python -m unittest discover -s ci -p 'test_*.py' -v
+      - name: Identify regression compilation cache
+        id: identity
+        run: python ci/cache_regression.py identify upstream-runtime source-check
+      - name: Restore downloaded Rust dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+          key: stirling-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('upstream-runtime/Cargo.lock') }}
+          restore-keys: |
+            stirling-registry-v1-${{ runner.os }}-${{ runner.arch }}-
+      - name: Restore compiled regression workspace
+        id: compiled
+        uses: actions/cache/restore@v4
+        with:
+          path: upstream-runtime/target
+          key: ${{ steps.identity.outputs.cache_prefix }}-${{ steps.identity.outputs.source_digest }}
+          restore-keys: |
+            ${{ steps.identity.outputs.cache_prefix }}-
+      - name: Restore verified source timestamps
+        run: python ci/cache_regression.py prepare upstream-runtime source-check
       - name: Type-check diagnostic launcher, no game executable
         working-directory: upstream-runtime
         run: cargo +stable check --locked --target x86_64-pc-windows-msvc -p darner --features diagnostics
+      - name: Record stable compiled source timestamps
+        if: success()
+        run: python ci/cache_regression.py record upstream-runtime source-check
+      - name: Save compiled regression workspace
+        if: success() && steps.compiled.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: upstream-runtime/target
+          key: ${{ steps.identity.outputs.cache_prefix }}-${{ steps.identity.outputs.source_digest }}
