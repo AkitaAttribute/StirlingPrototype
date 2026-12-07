@@ -47,6 +47,9 @@ fn worker(){
         let mut count=0u64;
         let mut batch=Vec::new();
         for mut r in ranges{count+=r.iter().map(|r|u64::from(r.3)).sum::<u64>();batch.append(&mut r);}
+        batch.retain(|&(heap,id,first,n)|{
+            if n==0{crate::draw::stirling_release_shared(heap,id,first);false}else{true}
+        });
         crate::descriptor::release_dynamic_batch(&batch,true);
         let mut s=STATE.lock().unwrap_or_else(|e|e.into_inner());
         s.releasing=false;s.generation=s.generation.wrapping_add(1);
