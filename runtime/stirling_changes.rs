@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet,HashMap};
-use std::sync::atomic::{AtomicU64,Ordering};
+use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
 use std::sync::{Mutex,OnceLock};
 
 /// Immutable descriptor identity. The hash map compares the entire record
@@ -70,6 +70,25 @@ static PAGE_BITS:[AtomicU64;PAGE_WORDS]=[const{AtomicU64::new(0)};PAGE_WORDS];
 static PAGE_SUMMARY:[AtomicU64;SUMMARY_WORDS]=[const{AtomicU64::new(0)};SUMMARY_WORDS];
 static PAGES:OnceLock<Mutex<Pages>>=OnceLock::new();
 static CONSUMER:Mutex<()>=Mutex::new(());
+static RANGE_OVERFLOW:AtomicBool=AtomicBool::new(false);
+const PAGE_BYTES:usize=65536;
+const MAX_RANGE_PAGES:usize=32768;
+fn page_span(at:usize,len:usize)->Option<std::ops::Range<usize>>{
+    if len==0{return Some(0..0);}
+    let end=at.checked_add(len)?;
+    let first=at/PAGE_BYTES;
+    let last=end.div_ceil(PAGE_BYTES);
+    if last-first>MAX_RANGE_PAGES{return None;}
+    Some(first..last)
+}
+/// Publish completed writes independently of the lifetime of a journal asking.
+/// The consumer resolves physical aliases; oversized ranges request recovery.
+pub(crate) fn note_range(at:usize,len:usize){
+    match page_span(at,len){
+        Some(pages)=>{for p in pages{note_page(p);}},
+        None=>{RANGE_OVERFLOW.store(true,Ordering::Release);}
+    }
+}
 pub(crate) fn note_page(page:usize){
     let word=page/64;
     if word<PAGE_WORDS{
@@ -92,9 +111,36 @@ pub(crate) fn take_pages()->(bool,Vec<usize>){
             while bits!=0{out.push(w*64+bits.trailing_zeros() as usize);bits&=bits-1;}
         }
     }
-    (overflow,out)
+    let range_overflow=RANGE_OVERFLOW.swap(false,Ordering::AcqRel);
+    (overflow || range_overflow,out)
 }
 
+/// Exact-address generations owned by each sparse page-epoch leaf. A group
+/// bound is raised before publishing the individual write epoch. A collision
+/// with an unrelated guest address cannot force a check of this leaf.
+pub(crate) struct EpochLeaf{
+    pages:[AtomicU64;1024],
+    groups:[AtomicU64;32],
+}
+impl EpochLeaf{
+    pub(crate) fn new()->Self{
+        Self{pages:[const{AtomicU64::new(0)};1024],groups:[const{AtomicU64::new(0)};32]}
+    }
+    pub(crate) fn mark(&self,offset:usize,epoch:u64){
+        self.groups[offset/32].fetch_max(epoch,Ordering::Release);
+        self.pages[offset].store(epoch,Ordering::Release);
+    }
+    pub(crate) fn group_current(&self,offset:usize,epoch:u64)->bool{
+        self.groups[offset/32].load(Ordering::Acquire)<=epoch
+    }
+    pub(crate) fn group_end(page:usize,limit:usize)->usize{
+        page.saturating_add(32-page%32).min(limit)
+    }
+}
+impl std::ops::Index<usize> for EpochLeaf{
+    type Output=AtomicU64;
+    fn index(&self,offset:usize)->&Self::Output{&self.pages[offset]}
+}
 /// Conservative generation upper bound per bucket. Hash collisions make
 /// the bound newer, never older, so they can only cause extra checks.
 const BUCKETS:usize=1<<16;
@@ -146,14 +192,26 @@ pub(crate) fn full_block(block:usize,from:usize,to:usize,bytes:usize)->bool{
         let (lost,pages)=p.drain();assert!(lost);assert_eq!(pages.len(),32768);
         assert_eq!(p.drain(),(false,vec![]));
     }
-    #[test]fn range_generation_is_conservative_even_with_collisions(){
-        let p=0x1234000;
-        wrote(p,99);assert!(!range_current(p,p+1,98));
-        assert!(range_current(p,p+1,99));
-        wrote(p+(BUCKETS<<SHIFT),101);
-        assert!(!range_current(p,p+1,100));
-        assert!(range_current(p,p+1,101));
-        assert!(!range_current(p,p+1,0));
+    #[test]fn leaf_generations_are_exact_by_group_and_table(){
+        let a=EpochLeaf::new();let b=EpochLeaf::new();
+        a.mark(31,99);a.mark(32,101);
+        assert!(!a.group_current(0,98));
+        assert!(a.group_current(0,99));
+        assert!(!a.group_current(32,100));
+        assert!(a.group_current(32,101));
+        assert!(b.group_current(0,0));
+        assert_eq!(a[31].load(Ordering::Acquire),99);
+        a.mark(0,3);
+        assert!(!a.group_current(0,98));
+        assert_eq!(EpochLeaf::group_end(31,100),32);
+        assert_eq!(EpochLeaf::group_end(32,35),35);
+    }
+    #[test]fn completed_write_spans_are_bounded_and_cover_partial_pages(){
+        assert_eq!(page_span(65535,2),Some(0..2));
+        assert_eq!(page_span(65536,65536),Some(1..2));
+        assert_eq!(page_span(5,0),Some(0..0));
+        assert_eq!(page_span(usize::MAX,2),None);
+        assert_eq!(page_span(0,(MAX_RANGE_PAGES+1)*PAGE_BYTES),None);
     }
     #[test]fn partial_blocks_cannot_be_admitted(){
         assert!(full_block(65536,65536,131072,65536));
