@@ -83,3 +83,29 @@ mod tests{
         assert!(!prefer_slab(200000,262144,42));
     }
 }
+
+/// Submission-ordered fence queue; no retire on a removed device.
+pub(crate) struct FenceRetire<T>{items:std::collections::VecDeque<(u64,T)>}
+impl<T> FenceRetire<T>{
+    pub(crate) const fn new()->Self{Self{items:std::collections::VecDeque::new()}}
+    pub(crate) fn push(&mut self,fence:u64,item:T){
+        debug_assert!(self.items.back().is_none_or(|(f,_)|*f<=fence));
+        self.items.push_back((fence,item));
+    }
+    pub(crate) fn first(&self)->Option<u64>{self.items.front().map(|(f,_)|*f)}
+    pub(crate) fn completed(&mut self,fence:u64)->Vec<T>{
+        if fence==u64::MAX{return Vec::new();}
+        let mut out=Vec::new();
+        while self.first().is_some_and(|f|f<=fence){
+            out.push(self.items.pop_front().unwrap().1);
+        }
+        out
+    }
+}
+#[cfg(test)]
+#[test]fn descriptor_leases_retire_only_after_native_fence(){
+    let mut q=FenceRetire::new();q.push(11,1);q.push(11,2);q.push(15,3);
+    assert_eq!(q.completed(10),Vec::<i32>::new());assert_eq!(q.completed(u64::MAX),Vec::<i32>::new());
+    assert_eq!(q.completed(11),vec![1,2]);assert_eq!(q.first(),Some(15));
+    assert_eq!(q.completed(14),Vec::<i32>::new());assert_eq!(q.completed(15),vec![3]);assert_eq!(q.first(),None);
+}
