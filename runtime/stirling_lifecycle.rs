@@ -125,13 +125,40 @@ impl Ranges{
         self.ranges.insert(start,end);
     }
 }
+// A unique deadline per key, with O(log n) insert/removal and O(1) next
+// deadline lookup. No scans of unrelated candidates to discover runnable work.
+#[derive(Default)]
+struct Deadlines {
+    by_key:BTreeMap<usize,std::time::Instant>,
+    by_time:BTreeSet<(std::time::Instant,usize)>,
+}
+impl Deadlines {
+    fn earlier(&mut self,id:usize,at:std::time::Instant){
+        if let Some(&old)=self.by_key.get(&id){
+            if old<=at{return;}
+            self.by_time.remove(&(old,id));
+        }
+        self.by_key.insert(id,at);
+        self.by_time.insert((at,id));
+    }
+    fn next(&self)->Option<std::time::Instant>{self.by_time.first().map(|&(at,_)|at)}
+    fn pop_due(&mut self,now:std::time::Instant,limit:usize)->Vec<usize>{
+        let mut out=Vec::new();
+        while out.len()<limit && self.next().is_some_and(|at|at<=now){
+            let (_,id)=self.by_time.pop_first().unwrap();
+            self.by_key.remove(&id);
+            out.push(id);
+        }
+        out
+    }
+}
 #[cfg(all(windows,not(stirling_standalone)))]
 mod live{
     use super::*;
     use std::sync::{Condvar,atomic::{AtomicBool,Ordering}};
     use std::time::{Duration,Instant};
     #[derive(Default)]
-    struct Work{ranges:Ranges,first:Option<Instant>,due:BTreeMap<usize,Instant>}
+    struct Work{ranges:Ranges,first:Option<Instant>,due:Deadlines}
     static WORK:OnceLock<(Mutex<Work>,Condvar)>=OnceLock::new();
     static RECOVER:AtomicBool=AtomicBool::new(false);
     static START:OnceLock<bool>=OnceLock::new();
@@ -163,23 +190,22 @@ mod live{
                         for (a,b) in ranges.ranges{index.overlaps(a,b,&mut ids);}
                     }
                     w=m.lock().unwrap_or_else(|e|e.into_inner());
-                    for id in ids{w.due.entry(id).or_insert(now);}
+                    for id in ids{w.due.earlier(id,now);}
                 }
                 let now=Instant::now();
-                let ids:Vec<_>=w.due.iter().filter(|(_,t)|**t<=now).take(128).map(|(&id,_)|id).collect();
+                let ids=w.due.pop_due(now,128);
                 if !ids.is_empty(){
-                    for id in &ids{w.due.remove(id);}
                     drop(w);
                     let retry=crate::resource::retire_event_candidates(&ids);
                     w=m.lock().unwrap_or_else(|e|e.into_inner());
                     let later=Instant::now()+Duration::from_millis(1000);
-                    for id in retry{w.due.entry(id).or_insert(later);}
+                    for id in retry{w.due.earlier(id,later);}
                     // Give recording threads time when large streaming bursts arrive.
                     drop(w);
                     std::thread::yield_now();
                     break;
                 }
-                let next=w.first.into_iter().chain(w.due.values().copied()).min();
+                let next=w.first.into_iter().chain(w.due.next()).min();
                 w=match next{
                     Some(t)=>c.wait_timeout(w,t.saturating_duration_since(Instant::now())).unwrap_or_else(|e|e.into_inner()).0,
                     None=>c.wait(w).unwrap_or_else(|e|e.into_inner()),
@@ -228,6 +254,21 @@ mod tests{
         i.overlaps(155,200,&mut hits);assert_eq!(hits,BTreeSet::from([1,2]));
         i.remove(1);i.touch(1,11,||Some((900,10)));
         hits.clear();i.overlaps(155,200,&mut hits);assert_eq!(hits,BTreeSet::from([2]));
+    }
+    #[test]fn deadline_index_orders_and_coalesces_retries(){
+        use std::time::{Instant,Duration};
+        let now=Instant::now();
+        let mut q=Deadlines::default();
+        for id in 0..10000{q.earlier(id,now+Duration::from_secs(10));}
+        q.earlier(9999,now);
+        q.earlier(9999,now+Duration::from_secs(1));
+        q.earlier(2,now+Duration::from_secs(1));
+        assert_eq!(q.next(),Some(now));
+        assert_eq!(q.pop_due(now,128),vec![9999]);
+        assert_eq!(q.pop_due(now+Duration::from_secs(1),128),vec![2]);
+        assert_eq!(q.by_key.len(),9998);
+        assert_eq!(q.by_time.len(),9998);
+        assert_eq!(q.pop_due(now+Duration::from_secs(10),128).len(),128);
     }
     #[test]fn unmaps_merge_and_overflow_is_explicit(){
         let mut r=Ranges::default();
