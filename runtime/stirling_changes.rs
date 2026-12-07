@@ -10,9 +10,21 @@ struct TableKey { mapping:u64, words:Vec<[u32;3]> }
 struct Tables{frame:u64,keys:HashMap<TableKey,u64>}
 static TABLES:OnceLock<Mutex<Tables>>=OnceLock::new();
 static NEXT:AtomicU64=AtomicU64::new(1);
+#[derive(Default)]
+pub(crate) struct LocalTables{keys:HashMap<Vec<[u32;3]>,u64>}
+impl LocalTables{
+    pub(crate) fn clear(&mut self){self.keys.clear();}
+    pub(crate) fn identity(&mut self,words:&[[u32;3]])->u64{
+        if let Some(&id)=self.keys.get(words){return id;}
+        let id=NEXT.fetch_add(1,Ordering::Relaxed);
+        if self.keys.len()<32768 && words.len()<=4096{self.keys.insert(words.to_vec(),id);}
+        id
+    }
+}
 pub(crate) fn table_identity(frame:u64,mapping:u64,words:Vec<[u32;3]>)->u64{
     let mut t=TABLES.get_or_init(||Mutex::new(Tables::default())).lock().unwrap_or_else(|e|e.into_inner());
     if t.frame!=frame{t.frame=frame;t.keys.clear();}
+    if mapping&1!=0{return NEXT.fetch_add(1,Ordering::Relaxed);}
     let key=TableKey{mapping,words};
     if let Some(&id)=t.keys.get(&key){return id;}
     let id=NEXT.fetch_add(1,Ordering::Relaxed);
@@ -49,10 +61,35 @@ impl Pages {
         (std::mem::take(&mut self.overflow),std::mem::take(&mut self.pages).into_iter().collect())
     }
 }
+const PAGE_WORDS:usize=1<<15;
+const SUMMARY_WORDS:usize=PAGE_WORDS/64;
+static PAGE_BITS:[AtomicU64;PAGE_WORDS]=[const{AtomicU64::new(0)};PAGE_WORDS];
+static PAGE_SUMMARY:[AtomicU64;SUMMARY_WORDS]=[const{AtomicU64::new(0)};SUMMARY_WORDS];
 static PAGES:OnceLock<Mutex<Pages>>=OnceLock::new();
-pub(crate) fn note_page(page:usize){PAGES.get_or_init(||Mutex::new(Pages::default())).lock().unwrap_or_else(|e|e.into_inner()).note(page);}
+static CONSUMER:Mutex<()>=Mutex::new(());
+pub(crate) fn note_page(page:usize){
+    let word=page/64;
+    if word<PAGE_WORDS{
+        let bit=1u64<<(page%64);
+        let prior=PAGE_BITS[word].fetch_or(bit,Ordering::Release);
+        if prior==0{PAGE_SUMMARY[word/64].fetch_or(1u64<<(word%64),Ordering::Release);}
+    }else{
+        PAGES.get_or_init(||Mutex::new(Pages::default())).lock().unwrap_or_else(|e|e.into_inner()).note(page);
+    }
+}
 pub(crate) fn take_pages()->(bool,Vec<usize>){
-    PAGES.get_or_init(||Mutex::new(Pages::default())).lock().unwrap_or_else(|e|e.into_inner()).drain()
+    let _one=CONSUMER.lock().unwrap_or_else(|e|e.into_inner());
+    let (overflow,mut out)=PAGES.get_or_init(||Mutex::new(Pages::default())).lock().unwrap_or_else(|e|e.into_inner()).drain();
+    for (s,summary) in PAGE_SUMMARY.iter().enumerate(){
+        let mut words=summary.swap(0,Ordering::AcqRel);
+        while words!=0{
+            let w=s*64+words.trailing_zeros() as usize;
+            words&=words-1;
+            let mut bits=PAGE_BITS[w].swap(0,Ordering::AcqRel);
+            while bits!=0{out.push(w*64+bits.trailing_zeros() as usize);bits&=bits-1;}
+        }
+    }
+    (overflow,out)
 }
 
 /// Conservative generation upper bound per bucket. Hash collisions make
@@ -80,6 +117,9 @@ pub(crate) fn full_block(block:usize,from:usize,to:usize,bytes:usize)->bool{
         assert_eq!(a,table_identity(900,2,vec![[1,2,3]]));
         assert_ne!(a,table_identity(900,2,vec![[1,2,4]]));
         assert_ne!(a,table_identity(900,4,vec![[1,2,3]]));
+        assert_ne!(table_identity(900,3,vec![[1,2,3]]),table_identity(900,3,vec![[1,2,3]]));
+        let mut local=LocalTables::default();let l=local.identity(&[[1,2,3]]);
+        assert_eq!(l,local.identity(&[[1,2,3]]));local.clear();assert_ne!(l,local.identity(&[[1,2,3]]));
     }
     #[test]fn state_change_stream_preserves_distinct_slots_and_values(){
         let mut s=StateChanges::default();
