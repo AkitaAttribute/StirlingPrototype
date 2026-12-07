@@ -51,6 +51,43 @@ pub(crate) fn relative_range(base:usize,len:usize,at:usize,n:usize,block:usize)-
 // the former. Keep the original twin path otherwise.
 pub(crate) fn use_private_heap(hooks_verified:bool)->bool{!hooks_verified}
 
+// Deferred descriptor slots: an update renews the same logical work item.
+// An earlier pending deadline already consumes the most recent record;
+// preserving that deadline maintains the visibility of the old grace path.
+#[derive(Default)]
+pub(crate) struct SlotDeadlines {
+    by_slot:std::collections::HashMap<u32,u64>,
+    by_due:std::collections::BTreeMap<u64,std::collections::BTreeSet<u32>>,
+}
+impl SlotDeadlines {
+    pub(crate) fn schedule(&mut self,frame:u64,grace:u64,slots:impl IntoIterator<Item=u32>){
+        let due=frame.saturating_add(grace);
+        for slot in slots{
+            if let Some(&old)=self.by_slot.get(&slot){
+                if old<=due{continue;}
+                if let Some(bucket)=self.by_due.get_mut(&old){
+                    bucket.remove(&slot);
+                    if bucket.is_empty(){self.by_due.remove(&old);}
+                }
+            }
+            self.by_slot.insert(slot,due);
+            self.by_due.entry(due).or_default().insert(slot);
+        }
+    }
+    pub(crate) fn take(&mut self,frame:u64)->Vec<u32>{
+        let mut result=Vec::new();
+        while self.by_due.first_key_value().is_some_and(|(&due,_)|due<=frame){
+            let (_,slots)=self.by_due.pop_first().unwrap();
+            for slot in slots{
+                self.by_slot.remove(&slot);
+                result.push(slot);
+            }
+        }
+        result.sort_unstable();
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -74,6 +111,23 @@ mod tests {
         assert_eq!(relative_range(65536,131072,0,65536,65536),None);
         assert_eq!(relative_range(65536,131072,196608,1,65536),None);
         assert_eq!(relative_range(65536,131072,65536,0,65536),None);
+    }
+    #[test]fn descriptor_deadlines_coalesce_and_preserve_first_visibility(){
+        let mut q=SlotDeadlines::default();
+        q.schedule(5,4,[1,2,2,3]);
+        for frame in 6..9{q.schedule(frame,4,[2,2,3]);}
+        assert_eq!(q.by_slot.len(),3);
+        assert!(q.take(8).is_empty());
+        assert_eq!(q.take(9),vec![1,2,3]);
+        assert!(q.take(13).is_empty());
+        q.schedule(9,4,[2]);assert_eq!(q.take(13),vec![2]);
+    }
+    #[test]fn out_of_order_descriptor_notifications_retain_earliest_deadline(){
+        let mut q=SlotDeadlines::default();
+        q.schedule(100,4,[1,9]);q.schedule(7,4,[1,2]);
+        assert_eq!(q.take(11),vec![1,2]);
+        assert_eq!(q.take(104),vec![9]);
+        assert!(q.by_due.is_empty()&&q.by_slot.is_empty());
     }
     #[test]fn verified_hooks_select_aliasable_backing(){
         assert!(!use_private_heap(true));assert!(use_private_heap(false));
