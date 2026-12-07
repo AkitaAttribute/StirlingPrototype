@@ -125,7 +125,7 @@ impl Ranges{
         self.ranges.insert(start,end);
     }
 }
-#[cfg(windows)]
+#[cfg(all(windows,not(stirling_standalone)))]
 mod live{
     use super::*;
     use std::sync::{Condvar,atomic::{AtomicBool,Ordering}};
@@ -188,9 +188,9 @@ mod live{
         }
     }
 }
-#[cfg(windows)]
+#[cfg(all(windows,not(stirling_standalone)))]
 pub(crate) fn unmapped(at:usize,len:usize){live::note(at,len);}
-#[cfg(windows)]
+#[cfg(all(windows,not(stirling_standalone)))]
 pub(crate) fn recovery()->bool{live::recover()}
 
 #[cfg(test)]
