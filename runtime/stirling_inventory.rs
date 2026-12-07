@@ -52,13 +52,43 @@ pub(crate) fn import(local:&Path,old:&Path)->io::Result<Option<(usize,usize)>>{
     File::create(local.join(MARK))?.sync_all()?;
     Ok(Some((shaders,pipelines)))
 }
+fn migrate_early(local: &Path, old: &Path) -> io::Result<()> {
+    const EARLY: &str = "early-pipelines.txt";
+    let marker = local.join("stirling-imported-early-v1");
+    if local == old || marker.exists() || !local.join(PIPELINES).is_file() || !old.join(EARLY).is_file() { return Ok(()); }
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(windows)] { use std::os::windows::fs::OpenOptionsExt; options.share_mode(0); }
+    let _lock = options.open(local.join("stirling-inventory-import.lock"))?;
+    if marker.exists() { return Ok(()); }
+    let previous = match fs::read_to_string(local.join(EARLY)) {
+        Ok(s) => s, Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(), Err(e) => return Err(e),
+    };
+    let legacy = fs::read_to_string(old.join(EARLY))?;
+    let mut seen = HashSet::new();
+    let tmp = local.join(format!("early-pipelines.import-{}.tmp", std::process::id()));
+    let result = (|| {
+        let mut out = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+        for key in previous.lines().chain(legacy.lines()).map(str::trim) {
+            if key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit()) && seen.insert(key) {
+                writeln!(out, "{key}")?;
+            }
+        }
+        out.sync_all()?; drop(out);
+        fs::rename(&tmp, local.join(EARLY))?;
+        File::create(&marker)?.sync_all()
+    })();
+    if result.is_err() { let _ = fs::remove_file(tmp); }
+    result
+}
 pub(crate) fn migrate(cache:&Path){
     let Some(appdata)=std::env::var_os("LOCALAPPDATA") else{return};
     let old=PathBuf::from(appdata).join("StirlingPrototype").join("cache").join("pipelines");
     match import(&cache.join("pipelines"),&old){
         Ok(Some((s,p)))=>println!("Stirling imported legacy inventory: {s} shaders, {p} pipelines"),
-        Ok(None)=>(),Err(e)=>eprintln!("Stirling inventory import deferred: {e}")
+        Ok(None)=>(),Err(e)=>{eprintln!("Stirling inventory import deferred: {e}");return;}
     }
+    if let Err(e) = migrate_early(&cache.join("pipelines"), &old) { eprintln!("Stirling early pipeline list import deferred: {e}"); }
 }
 #[cfg(test)]
 mod tests{
@@ -78,6 +108,13 @@ mod tests{
         assert_eq!(fs::read(local.join(PIPELINES)).unwrap(),[pipeline(2),pipeline(3),pipeline(1)].concat());
         assert_eq!(fs::read(old.join(PIPELINES)).unwrap(),[pipeline(1),pipeline(2)].concat());
         assert_eq!(import(&local,&old).unwrap(),None);
+        let k1 = "a".repeat(32); let k2 = "b".repeat(32);
+        fs::write(old.join("early-pipelines.txt"), format!("{k1}\n{k2}\n")).unwrap();
+        fs::write(local.join("early-pipelines.txt"), format!("{k2}\n")).unwrap();
+        migrate_early(&local, &old).unwrap();
+        assert_eq!(fs::read_to_string(local.join("early-pipelines.txt")).unwrap(), format!("{k2}\n{k1}\n"));
+        migrate_early(&local, &old).unwrap();
+        assert_eq!(fs::read_to_string(local.join("early-pipelines.txt")).unwrap(), format!("{k2}\n{k1}\n"));
         fs::remove_dir_all(root).unwrap();
     }
 }
