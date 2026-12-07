@@ -155,3 +155,27 @@ mod tests{
         assert_eq!(packets,vec![Packet{first:0,count:2,pair_at:320,words:3},Packet{first:2,count:1,pair_at:368,words:1}]);assert_eq!(t,TransferTotals{used:384,run_bytes:308,pair_words:4});
     }
 }
+
+/// Never wraps or reuses an occupied physical range. Allocation failure
+/// leaves the cursor unchanged. A new block gets a new independent cursor.
+#[derive(Default)]
+pub(crate) struct ArenaCursor{next:u64}
+impl ArenaCursor{
+    pub(crate) fn reserve(&mut self,capacity:u64,bytes:u64,alignment:u64)->Option<u64>{
+        if bytes==0||!alignment.is_power_of_two(){return None;}
+        let at=self.next.checked_add(alignment-1)?&!(alignment-1);
+        let end=at.checked_add(bytes)?;
+        if end>capacity{return None;}
+        self.next=end;Some(at)
+    }
+}
+#[cfg(test)]
+#[test]fn native_arena_never_reuses_live_offsets(){
+    let mut a=ArenaCursor::default();
+    assert_eq!(a.reserve(1024,129,64),Some(0));
+    assert_eq!(a.reserve(1024,65,256),Some(256));
+    assert_eq!(a.reserve(1024,900,64),None);
+    assert_eq!(a.reserve(1024,100,64),Some(384));
+    assert_eq!(a.reserve(1024,1,3),None);
+    assert_eq!(a.reserve(1024,u64::MAX,64),None);
+}
