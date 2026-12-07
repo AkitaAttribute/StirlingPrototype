@@ -141,19 +141,6 @@ impl std::ops::Index<usize> for EpochLeaf{
     type Output=AtomicU64;
     fn index(&self,offset:usize)->&Self::Output{&self.pages[offset]}
 }
-/// Conservative generation upper bound per bucket. Hash collisions make
-/// the bound newer, never older, so they can only cause extra checks.
-const BUCKETS:usize=1<<16;
-static GENERATIONS:[AtomicU64;BUCKETS]=[const{AtomicU64::new(0)};BUCKETS];
-const SHIFT:usize=5;
-fn bucket(page:usize)->usize{(page>>SHIFT)&(BUCKETS-1)}
-pub(crate) fn wrote(page:usize,generation:u64){GENERATIONS[bucket(page)].fetch_max(generation,Ordering::Release);}
-pub(crate) fn range_current(first:usize,last:usize,generation:u64)->bool{
-    if generation==0 || first>=last{return false;}
-    let a=first>>SHIFT;let b=(last-1)>>SHIFT;
-    if b-a>=BUCKETS{return false;}
-    (a..=b).all(|p|GENERATIONS[p&(BUCKETS-1)].load(Ordering::Acquire)<=generation)
-}
 /// A lazy write can only omit eager reconciliation after protection and
 /// ownership were actually installed. Partial blocks remain eager.
 pub(crate) fn full_block(block:usize,from:usize,to:usize,bytes:usize)->bool{
