@@ -179,3 +179,24 @@ impl ArenaCursor{
     assert_eq!(a.reserve(1024,1,3),None);
     assert_eq!(a.reserve(1024,u64::MAX,64),None);
 }
+
+/// Project only the written bytes of one mapped physical block into an alias.
+/// Do not invalidate an unrelated texture sharing the remainder of a block.
+pub(crate) fn alias_write_span(at:usize,len:usize,block:usize,other:usize,size:usize)->Option<(usize,usize)>{
+    let lo=at.max(block);
+    let hi=at.saturating_add(len).min(block.saturating_add(size));
+    if lo>=hi{return None;}
+    let start=other.checked_add(lo-block)?;
+    start.checked_add(hi-lo)?;
+    Some((start,hi-lo))
+}
+#[cfg(test)]
+#[test]fn direct_landing_alias_ranges_are_byte_exact(){
+    let b=65536;
+    assert_eq!(alias_write_span(b+11,8,b,5*b,b),Some((5*b+11,8)));
+    assert_eq!(alias_write_span(2*b-4,12,b,5*b,b),Some((6*b-4,4)));
+    assert_eq!(alias_write_span(2*b-4,12,2*b,9*b,b),Some((9*b,8)));
+    assert_eq!(alias_write_span(b-1,1,b,5*b,b),None);
+    assert_eq!(alias_write_span(b,0,b,5*b,b),None);
+    assert_eq!(alias_write_span(b+11,8,b,usize::MAX-4,b),None);
+}
