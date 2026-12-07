@@ -480,6 +480,50 @@ fn frame_times_line(intervals: &mut Vec<f32>) {""")
     replace_once(source / "crates/darner-gpu/src/gpu_owned.rs", "        let mut map = entries();\n        map.retain(|(_, e)| !Arc::ptr_eq(e, &entry));\n        for &view in &views {\n            OWNED_BITS.clear(view / BLOCK);\n        }\n        ACTIVE_COUNT.fetch_sub(1, Ordering::AcqRel);\n        return false;", "        // A fault may already hold an Arc and be waiting on block_lock.\n        // Mark the cancelled entry gone before releasing that lock: it must\n        // not read back a submission which rejected ownership.\n        retire_entry(&entry, false);\n        return false;")
     replace_once(source / "crates/darner-gpu/src/gpu_owned.rs", "    let mut gone: Vec<Arc<Entry>> = Vec::new();\n    {\n        let mut map = entries();\n        let mut i = 0;\n        while i < map.len() {\n            if !(first..last).contains(&map[i].0) {\n                i += 1;\n                continue;\n            }\n            let entry = map.remove(i).1;\n            map.retain(|(_, e)| !Arc::ptr_eq(e, &entry));\n            gone.push(entry);\n        }\n    }\n    for entry in gone {\n        // The fault path may have taken it at the same moment: one of the two\n        // counts it out.\n        if !entry.gone.swap(true, Ordering::AcqRel) {\n            ACTIVE_COUNT.fetch_sub(1, Ordering::AcqRel);\n        }\n        for &(view, _) in entry.aliases.lock().unwrap_or_else(|e| e.into_inner()).iter() {\n            OWNED_BITS.clear(view / BLOCK);\n            DEMOTED_BITS.clear(view / BLOCK);\n        }\n    }", "    // Remove only the directory entries belonging to the old owner. Bits\n    // are cleared before releasing the directory lock, not after another\n    // owner may have published the same address.\n    let mut map = entries();\n    while let Some(entry) = map.iter().find(|(block, _)| (first..last).contains(block)).map(|(_, e)| e.clone()) {\n        retire_entry_locked(&mut map, &entry, true);\n    }")
     replace_once(source / "crates/darner-gpu/src/gpu_owned.rs", "/// The memory is gone (`title_memory_freed`, `title_memory_unmapping`): the", "/// Retirement is serialized with admission. Never clear a bit by address\n/// after unlocking the directory: that address may now have a different owner.\nfn retire_entry_locked(map: &mut Vec<(usize, Arc<Entry>)>, entry: &Arc<Entry>, clear_demoted: bool) {\n    map.retain(|(block, owner)| {\n        if !Arc::ptr_eq(owner, entry) { return true; }\n        OWNED_BITS.clear(*block);\n        if clear_demoted { DEMOTED_BITS.clear(*block); }\n        false\n    });\n    if !entry.gone.swap(true, Ordering::AcqRel) {\n        ACTIVE_COUNT.fetch_sub(1, Ordering::AcqRel);\n    }\n}\n\nfn retire_entry(entry: &Arc<Entry>, clear_demoted: bool) {\n    let mut map = entries();\n    retire_entry_locked(&mut map, entry, clear_demoted);\n}\n\n/// The memory is gone (`title_memory_freed`, `title_memory_unmapping`): the")
+    # Adaptive, pointer-free root binding command templates; no native command replay.
+    thin = gpu / "list/thin.rs"
+    (gpu / "list/stirling_predict.rs").write_text((ROOT / "stirling_predict.rs").read_text(encoding="utf-8"), encoding="utf-8")
+    replace_once(thin, "use crate::descriptor::RtvRecord;", "mod stirling_predict;\nuse crate::descriptor::RtvRecord;")
+    # thin.rs is itself a submodule of list; use explicit path for its sibling.
+    replace_once(thin, "mod stirling_predict;", "#[path = \"stirling_predict.rs\"]\nmod stirling_predict;")
+    replace_once(thin, "fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {", """// ABI guard: persisted opcode shapes are valid only for this fixed layout.
+const _: () = {
+    assert!(Plain::COMPUTE_TABLE as u64 == 3);
+    assert!(Plain::GRAPHICS_TABLE as u64 == 4);
+    assert!(Plain::COMPUTE_CONSTANT as u64 == 5);
+    assert!(Plain::GRAPHICS_CONSTANT as u64 == 6);
+    assert!(Plain::COMPUTE_VIEW as u64 == 7);
+    assert!(Plain::GRAPHICS_VIEW as u64 == 8);
+};
+fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
+    let mut prediction = stirling_predict::Counters::default();""")
+    replace_once(thin, "    while i < stream.len() {\n        let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);", """    while i < stream.len() {
+        // Never cross an abandonment check, a draw, barrier, reset, heap
+        // replacement or external work. All four headers must match first.
+        if !skip && calls % 64 <= 59 && stirling_predict::eligible(stream[i]) {
+            if let Some((plan, consumed)) = stirling_predict::lookup(&stream[i..], &mut prediction) {
+                // Current recording's arguments only; no cached pointers,
+                // descriptors, resource generations or GPU-visible side effects.
+                super::with_binding(list, |s| {
+                    plan.arguments(&stream[i..i+consumed], |op, w| {
+                        match op {
+                            3 | 4 => s.set_table(op == 3, w[0] as u32, w[1]),
+                            5 | 6 => s.set_constants(op == 5, w[0] as u32, &[w[1] as u32], w[2] as u32),
+                            7 | 8 => s.set_view(op == 7, w[0] as u32, w[1]),
+                            _ => unreachable!("validated root binding"),
+                        }
+                    });
+                });
+                i += consumed;
+                calls += 4;
+                continue;
+            }
+        }
+        let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);""")
+    replace_once(thin, "    (calls, closed)\n}\n\n/// The table of a list", "    stirling_predict::finish(prediction);\n    (calls, closed)\n}\n\n/// The table of a list")
+    replace_once(thin, "    let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();", """    let p = stirling_predict::report();
+    tracing::info!(target: "stirling::predict", attempts=p[0], hits=p[1], learned=p[2], misses=p[3], locks_avoided=p[1].saturating_mul(3), "adaptive root binding batches");
+    let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();""")
     print(f"Applied Stirling runtime overlay to {actual}")
 
 if __name__ == "__main__":
