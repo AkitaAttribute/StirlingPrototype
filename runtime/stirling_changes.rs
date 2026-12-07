@@ -35,9 +35,12 @@ pub(crate) fn table_identity(frame:u64,mapping:u64,words:Vec<[u32;3]>)->u64{
 /// State assignments that are pure setters. Unknown calls invalidate the
 /// memo. Bindings are never carried across commands with side effects.
 #[derive(Default)]
-pub(crate) struct StateChanges { last:HashMap<(u64,u64,u64),[u64;3]> }
+pub(crate) struct StateChanges { last:HashMap<(u64,u64,u64),[u64;3]>, roots:HashMap<(u64,u64),u64> }
 impl StateChanges{
-    pub(crate) fn clear(&mut self){self.last.clear();}
+    pub(crate) fn clear(&mut self){self.last.clear();self.roots.clear();}
+    pub(crate) fn root_kind(&mut self,stage:u64,slot:u64,kind:u64){
+        if self.roots.insert((stage,slot),kind).is_some_and(|old|old!=kind){self.last.clear();}
+    }
     pub(crate) fn repeated(&mut self,op:u64,slot:u64,offset:u64,args:&[u64])->bool{
         if args.len()>3{self.clear();return false;}
         let mut value=[0;3];value[..args.len()].copy_from_slice(args);
@@ -129,6 +132,13 @@ pub(crate) fn full_block(block:usize,from:usize,to:usize,bytes:usize)->bool{
         assert!(!s.repeated(1,1,0,&[7]));
         assert!(!s.repeated(1,0,0,&[9]));
         s.clear();assert!(!s.repeated(1,0,0,&[9]));
+    }
+    #[test]fn root_rebinding_cannot_elide_a_previous_kind(){
+        let mut s=StateChanges::default();
+        s.root_kind(0,3,0);assert!(!s.repeated(1,3,0,&[3,7]));
+        s.root_kind(0,3,0);assert!(s.repeated(1,3,0,&[3,7]));
+        s.root_kind(0,3,1);assert!(!s.repeated(2,3,0,&[3,8]));
+        s.root_kind(0,3,0);assert!(!s.repeated(1,3,0,&[3,7]));
     }
     #[test]fn notifications_coalesce_and_overflow_is_explicit(){
         let mut p=Pages::default();
