@@ -524,6 +524,36 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
     replace_once(thin, "    let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();", """    let p = stirling_predict::report();
     tracing::info!(target: "stirling::predict", attempts=p[0], hits=p[1], learned=p[2], misses=p[3], locks_avoided=p[1].saturating_mul(3), "adaptive root binding batches");
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();""")
+    # GPU-local prediction and exact repair for indirect command parameters.
+    batch = gpu / "indirect/batch.rs"
+    (gpu / "indirect/stirling_gpu_recovery.hlsl").write_text((ROOT / "stirling_gpu_recovery.hlsl").read_text(encoding="utf-8"), encoding="utf-8")
+    replace_once(batch, "pub(crate) const SOURCE: &str = r#\"", "pub(crate) const RECOVERY_SOURCE: &str = include_str!(\"stirling_gpu_recovery.hlsl\");\npub(crate) const SOURCE: &str = r#\"")
+    indirect = gpu / "indirect.rs"
+    replace_once(indirect, "let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_from(&h.device, batch::SOURCE));", """let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| {
+            if std::env::var_os("STIRLING_GPU_RECOVERY").is_none_or(|v| v != "0") {
+                match make_from(&h.device, batch::RECOVERY_SOURCE) {
+                    Ok(c) => {
+                        tracing::info!(target: "stirling::predict", "GPU indirect recovery pipeline active");
+                        return Ok(c);
+                    }
+                    Err(e) => tracing::warn!(error=%e, "GPU recovery pipeline unavailable; using conventional GPU clamp"),
+                }
+            }
+            make_from(&h.device, batch::SOURCE)
+        });""")
+    replace_once(indirect, "    /// Records past the list's budget come out empty, and one read by many", (ROOT / "stirling_gpu_recovery_test.rs").read_text(encoding="utf-8") + "    /// Records past the list's budget come out empty, and one read by many")
+    host_rs = gpu / "host.rs"
+    replace_once(host_rs, "static BUDGET_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];", "static BUDGET_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];\nstatic STIRLING_GPU_RECOVERY_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];")
+    replace_once(host_rs, "                for k in 0..5 {\n                    words.add(k).write_volatile(0);", "                for k in 0..2 {\n                    STIRLING_GPU_RECOVERY_NOTES[k].fetch_add(u64::from(words.add(5+k).read_volatile()), Ordering::Relaxed);\n                }\n                for k in 0..7 {\n                    words.add(k).write_volatile(0);")
+    replace_once(host_rs, "let zeros = [0u64, 4, 8, 12, 16].map", "let zeros = [0u64, 4, 8, 12, 16, 20, 24].map")
+    replace_once(host_rs, "self.list.CopyBufferRegion(mapped, offset + 4, card, 4, 16);", "self.list.CopyBufferRegion(mapped, offset + 4, card, 4, 24);")
+    replace_once(host_rs, "crate::cardledger::asked(&buffer, 20);", "crate::cardledger::asked(&buffer, 28);")
+    replace_once(host_rs, "        let biggest = BUDGET_NOTES[1].swap(0, Ordering::Relaxed);", """        let biggest = BUDGET_NOTES[1].swap(0, Ordering::Relaxed);
+        let reused = STIRLING_GPU_RECOVERY_NOTES[0].swap(0, Ordering::Relaxed);
+        let repaired = STIRLING_GPU_RECOVERY_NOTES[1].swap(0, Ordering::Relaxed);
+        if reused != 0 || repaired != 0 {
+            tracing::info!(target: "stirling::predict", reused, repaired, frames, "GPU indirect prediction and recovery");
+        }""")
     print(f"Applied Stirling runtime overlay to {actual}")
 
 if __name__ == "__main__":

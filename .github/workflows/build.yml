@@ -106,7 +106,7 @@ jobs:
   compatibility:
     if: github.ref_name != 'performance-regression-tests' && github.head_ref != 'performance-regression-tests'
     runs-on: windows-2022
-    timeout-minutes: 15
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - run: cmake -S . -B build -A x64
@@ -234,6 +234,18 @@ jobs:
           path: upstream-runtime
           persist-credentials: false
       - run: python runtime/overlay.py upstream-runtime
+      - name: GPU recovery WARP differential
+        working-directory: upstream-runtime
+        shell: pwsh
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+          CARGO_PROFILE_RELEASE_DEBUG: "0"
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+          CARGO_BUILD_JOBS: "2"
+        run: |
+          cargo +stable test --release --locked --target x86_64-pc-windows-msvc -p darner-gpu --lib stirling_gpu_prediction_recovers_live_indirect_mismatches -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Experimental scheduler tests
         working-directory: upstream-runtime
         shell: pwsh

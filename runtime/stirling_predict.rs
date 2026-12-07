@@ -72,6 +72,10 @@ impl Cache {
         if row.iter().any(|e| e.plan == Some(p)) { return; }
         let i = row.iter().position(|e| e.plan.is_none())
             .unwrap_or_else(|| row.iter().enumerate().min_by_key(|(_, e)| e.hits).unwrap().0);
+        // Age only on capacity pressure, not on an unrelated valid match.
+        if row.iter().all(|e| e.plan.is_some()) {
+            for e in row.iter_mut() { e.hits /= 2; }
+        }
         row[i] = Entry { plan: Some(p), hits };
     }
     fn lookup(&mut self, stream: &[u64]) -> Lookup {
@@ -84,7 +88,7 @@ impl Cache {
                     e.hits = e.hits.saturating_add(1);
                     return if e.hits >= 2 { Lookup::Hit(p, end) } else { Lookup::Learned };
                 }
-                e.hits = e.hits.saturating_sub(1);
+                // A different shape is not evidence that this one is invalid.
             }
         }
         if let Some(p) = Plan::decode(stream) {
