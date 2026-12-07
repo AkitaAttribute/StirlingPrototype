@@ -45,24 +45,18 @@ unsafe fn changed32(last: &mut [u8], records: &[u8], first: u32, out: &mut Vec<u
 
 /// Adjacent scatter packets address consecutive pairs in the same upload
 /// buffer and the same destination UAV. Never reorder or bridge a gap.
-pub(crate) fn scatter_packets(packets: impl IntoIterator<Item=(u64,u32)>) -> Vec<(u64,u32)> {
-    let mut result:Vec<(u64,u32)>=Vec::new();
-    for (at,words) in packets {
-        if words==0 {continue;}
-        if let Some((base,n))=result.last_mut() {
-            if base.checked_add(u64::from(*n)*8)==Some(at) {
-                if let Some(total)=n.checked_add(words) {
-                    // The shader takes byte offsets as u32. Do not create an
-                    // aggregate whose final pair crosses that address range.
-                    if base.checked_add(u64::from(total)*8).is_some_and(|end| end <= u64::from(u32::MAX)+1) {
-                        *n=total;continue;
-                    }
-                }
-            }
+pub(crate) fn scatter_packets(packets: impl IntoIterator<Item=(u64,u32)>) -> impl Iterator<Item=(u64,u32)> {
+    let mut packets=packets.into_iter().filter(|&(_,n)|n!=0).peekable();
+    std::iter::from_fn(move || {
+        let (at,mut words)=packets.next()?;
+        while let Some(&(next,n))=packets.peek() {
+            let Some(total)=words.checked_add(n) else {break};
+            if at.checked_add(u64::from(words)*8)!=Some(next)
+                || !at.checked_add(u64::from(total)*8).is_some_and(|end|end<=u64::from(u32::MAX)+1) {break;}
+            packets.next();words=total;
         }
-        result.push((at,words));
-    }
-    result
+        Some((at,words))
+    })
 }
 
 #[cfg(test)]
@@ -92,10 +86,10 @@ mod tests {
     }
     #[test] fn scatter_merging_preserves_exact_pair_stream(){
         let input=[(0,3),(24,2),(48,1),(56,0),(56,2),(200,4),(32,1)];
-        let got=scatter_packets(input);
+        let got=scatter_packets(input).collect::<Vec<_>>();
         assert_eq!(got,vec![(0,5),(48,3),(200,4),(32,1)]);
         let expand=|p:&[(u64,u32)]|p.iter().flat_map(|&(a,n)|(0..n).map(move|i|a+u64::from(i)*8)).collect::<Vec<_>>();
         assert_eq!(expand(&input),expand(&got));
-        assert_eq!(scatter_packets([(u64::from(u32::MAX)-7,1),(u64::from(u32::MAX)+1,1)]).len(),2);
+        assert_eq!(scatter_packets([(u64::from(u32::MAX)-7,1),(u64::from(u32::MAX)+1,1)]).count(),2);
     }
 }
