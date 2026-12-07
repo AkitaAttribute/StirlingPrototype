@@ -44,3 +44,11 @@ Continue the event-driven renderer migration from db02738a783afe820a5970f3e60f11
 ## Current assessment
 
 Partial implementation only. No default lazy-readback enablement, complete descriptor virtualization, or removal of unobserved-write safeguards. Main and existing shader cache identities are unchanged.
+
+## Build failure follow-up — 2026-12-07
+
+- Windows x64 release run [47905150342](https://github.com/AkitaAttribute/StirlingPrototype/actions/runs/47905150342), head ffc0723, failed in both jobs at overlay application, before runtime compilation. All preceding C++ tests and standalone Rust regression suites passed.
+- The first failure was line 425 in overlay.py: the earlier raster-packet integration had already changed the thin recorder field anchor. A subsequent recorder setter anchor also referred to the replaced upstream code. The descriptor synchronization anchor matched both the sender and synchronous submission paths.
+- Commit 7deca0fe4719797bddc7391fa3220781eb526733 corrects all three anchors, preserving the existing raster packet implementation and applying the heap synchronization condition only in the intended synchronous path.
+- Replayed 144 literal replacements/trim operations across pinned thin.rs, host.rs, draw.rs, shadow.rs, gpu_owned.rs, watch.rs and inplace.rs in overlay order. Every checked anchor matched the intended count. This is a targeted anchor replay, not execution of the full Python integration or Windows Rust compilation.
+- Awaiting a successful CI run of the corrected source; actual game correctness remains unverified. No shader/cache identity or main branch changes.
