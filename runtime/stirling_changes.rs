@@ -146,7 +146,40 @@ impl std::ops::Index<usize> for EpochLeaf{
 pub(crate) fn full_block(block:usize,from:usize,to:usize,bytes:usize)->bool{
     bytes!=0 && block>=from && block.checked_add(bytes).is_some_and(|end|end<=to)
 }
+/// Locate every entry in a sorted key range without scanning unrelated pages.
+pub(crate) fn sorted_key_range<T>(entries:&[T],first:usize,end:usize,key:impl Fn(&T)->usize)->std::ops::Range<usize>{
+    let lo=entries.partition_point(|entry|key(entry)<first);
+    let hi=entries.partition_point(|entry|key(entry)<end);
+    lo..hi.max(lo)
+}
+/// Retain duplicate ownership entries: a block written through distinct copies
+/// cannot be marked clean for either one, even when the bytes coincide.
+pub(crate) fn sorted_block_range<T>(entries:&[(usize,T)],block:usize)->std::ops::Range<usize>{
+    let lo=entries.partition_point(|entry|entry.0<block);
+    let hi=entries.partition_point(|entry|entry.0<=block);
+    lo..hi
+}
 #[cfg(test)]mod tests{
+    #[test]fn indexed_landing_ranges_match_full_scan(){
+        let mut seed=19u64;
+        let mut entries=Vec::new();
+        for i in 0..8192{
+            seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            entries.push(((seed>>32) as usize%1024,i%3));
+        }
+        entries.sort_unstable_by_key(|e|e.0);
+        for block in 0..1100{
+            let actual=&entries[sorted_block_range(&entries,block)];
+            let expected:Vec<_>=entries.iter().copied().filter(|e|e.0==block).collect();
+            assert_eq!(actual,expected);
+            let first=block*16;
+            let pages=&entries[sorted_key_range(&entries,first,first+16,|e|e.0)];
+            let expected:Vec<_>=entries.iter().copied().filter(|e|e.0>=first&&e.0<first+16).collect();
+            assert_eq!(pages,expected);
+        }
+        assert_eq!(sorted_block_range(&[(usize::MAX,0)],usize::MAX),0..1);
+    }
+
     use super::*;
     #[test]fn identical_records_intern_but_mapping_change_does_not(){
         let a=table_identity(900,2,vec![[1,2,3]]);
