@@ -242,3 +242,71 @@ mod indexed_table_tests {
         assert!(selected_table_needs_snapshot(base, 0, 0, index));
     }
 }
+
+ 
+/// Immutable, recording-owned native buffer-view identity. No cache entry
+/// can extend the lifetime of a physical slot beyond its recording's fence.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(crate) struct ViewKey {
+    pub(crate) heap: u64,
+    pub(crate) record: [u32; 3],
+    pub(crate) mapping: u64,
+    pub(crate) shadow: u64,
+}
+#[derive(Default)]
+pub(crate) struct RecordingViews {
+    views: std::collections::HashMap<ViewKey, u32>,
+}
+impl RecordingViews {
+    pub(crate) fn get(&self, key: &ViewKey) -> Option<u32> { self.views.get(key).copied() }
+    pub(crate) fn insert(&mut self, key: ViewKey, index: u32) {
+        if self.views.len() < 262_144 { self.views.insert(key, index); }
+    }
+    pub(crate) fn clear(&mut self) { self.views.clear(); }
+}
+static VIRTUAL_TABLES: AtomicU64 = AtomicU64::new(0);
+static VIRTUAL_LOGICAL: AtomicU64 = AtomicU64::new(0);
+static VIRTUAL_NATIVE: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn virtual_sample(logical: u32, physical: u32) {
+    let tables = VIRTUAL_TABLES.fetch_add(1, Ordering::Relaxed) + 1;
+    VIRTUAL_LOGICAL.fetch_add(u64::from(logical), Ordering::Relaxed);
+    VIRTUAL_NATIVE.fetch_add(u64::from(physical), Ordering::Relaxed);
+    #[cfg(not(test))]
+    if tables.is_power_of_two() {
+        // Kept here as counters; the host reports them at frame cadence.
+    }
+    let _ = tables;
+}
+pub(crate) fn take_virtual_sample() -> (u64, u64, u64) {
+    (VIRTUAL_TABLES.swap(0, Ordering::Relaxed), VIRTUAL_LOGICAL.swap(0, Ordering::Relaxed),
+     VIRTUAL_NATIVE.swap(0, Ordering::Relaxed))
+}
+#[cfg(test)]
+mod virtual_table_tests {
+    use super::*;
+    #[test]
+    fn logical_table_space_is_independent_of_physical_fragmentation() {
+        let mut physical = FreeSlots::new(8);
+        assert_eq!(physical.allocate(0, 8), Some(0));
+        for i in [0, 2, 4, 6] { assert_eq!(physical.release(i, 1), 1); }
+        assert_eq!(physical.allocate(0, 4), None);
+        let mut logical = FreeSlots::new(1024);
+        let first = logical.allocate(0, 100).unwrap();
+        let map: Vec<_> = (0..4).map(|_| physical.allocate(0, 1).unwrap()).collect();
+        assert_eq!(map, vec![0, 2, 4, 6]);
+        assert_eq!(logical.release(first, 100), 100);
+    }
+    #[test]
+    fn reuse_is_recording_heap_and_generation_specific() {
+        let mut views = RecordingViews::default();
+        let key = ViewKey { heap: 7, record: [1, 2, 3], mapping: 12, shadow: 19 };
+        views.insert(key, 81);
+        assert_eq!(views.get(&key), Some(81));
+        assert_eq!(views.get(&ViewKey { heap: 8, ..key }), None);
+        assert_eq!(views.get(&ViewKey { mapping: 14, ..key }), None);
+        assert_eq!(views.get(&ViewKey { shadow: 20, ..key }), None);
+        assert_eq!(views.get(&ViewKey { record: [1, 2, 4], ..key }), None);
+        views.clear();
+        assert_eq!(views.get(&key), None);
+    }
+}

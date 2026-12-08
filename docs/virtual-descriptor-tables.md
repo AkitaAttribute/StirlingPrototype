@@ -1,0 +1,9 @@
+# Virtual descriptor table architecture (v1)
+
+This release replaces contiguous native allocations for ordinary recording-owned table snapshots with an immutable virtual directory. Direct table offsets retain their original semantics; translated shaders resolve tagged offsets to physical indices. Both scalar and per-lane descriptor loads are translated. Each table has a bounds header; invalid virtual selections resolve to the null slot. The logical directory and arbitrary physical ranges travel through the same fence retirement path. The directory is appended to the existing per-heap metadata buffer (48 MiB total per view heap); no extra per-stage root signature parameter is required beyond the existing table metadata binding.
+
+Recording-owned buffer views are interned by exact guest record, heap identity, mapping generation, and shadow generation. Texture views, CBVs, UAVs and recording-specific card copies are not reused this way. The old contiguous path remains for native ambient helper shaders that consume raw physical table offsets. Direct ResourceHeap (bindless) guest indices above the fitted host partition are not virtualized by this release; this is table virtualization, not complete guest-heap virtualization.
+
+The shader and program cache keys change intentionally because the new table ABI is incompatible. Old shader/library reuse must not bypass it. Existing disk data need not be deleted by the user.
+
+Acceptance: successful Windows compilation and shader translation, no device removal or startup regression, descriptor backing savings reported under stirling::virtual_tables, lower descriptor refusals and lower CPU time per comparable gameplay frame. Standalone tests cover logical/physical allocation independence and generation-scoped reuse; they do not substitute for a Windows GPU gameplay test.
