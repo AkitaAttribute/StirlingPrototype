@@ -23,6 +23,7 @@ use super::*;
 use crate::shadow::Shadow;
 
 mod onepass;
+mod compact_upload;
 
 pub(crate) fn own() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -62,29 +63,7 @@ pub(crate) fn words_under() -> bool {
     *ON.get_or_init(|| own() && std::env::var_os("DARNER_UNDER_WORDS").is_none_or(|v| v != "0"))
 }
 
-const SCATTER: &str = r#"
-#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0)"
-cbuffer Part : register(b0) { uint at; uint count; };
-ByteAddressBuffer pairs : register(t0);
-RWByteAddressBuffer card : register(u0);
-[RootSignature(RS)]
-[numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID) {
-    // Compact mode: one GPU workgroup per exact contiguous changed run.
-    // The CPU supplies one header and copies the bytes without expanding
-    // every word into an offset/value pair. Existing pair packets remain valid.
-    if ((count & 0x80000000u) != 0u) {
-        uint3 h = pairs.Load3(at + group.x * 16u);
-        if (lane.x < h.z) {
-            card.Store(h.x + lane.x * 4u, pairs.Load(h.y + lane.x * 4u));
-        }
-        return;
-    }
-    if (id.x >= count) return;
-    uint2 p = pairs.Load2(at + id.x * 8u);
-    card.Store(p.x, p.y);
-}
-"#;
+const SCATTER: &str = include_str!("send/scatter.hlsl");
 
 struct Pass {
     root: ID3D12RootSignature,
@@ -1196,8 +1175,7 @@ fn take_compact(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::Di
     let began = std::time::Instant::now();
     let mut plan = PlanBuffers::take();
     let mut at = 0u64;
-    let mut legacy_bytes = 0u64;
-    let mut payload_bytes = 0u64;
+    let mut old_words = 0u64;
     let mut total_packets = 0u64;
     for (_, ranges) in dirty {
         let first = plan.runs.len();
@@ -1209,29 +1187,27 @@ fn take_compact(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::Di
             if short(a,n) {
                 u32::try_from(b).ok()?;
                 count = count.checked_add(1)?;
-                bytes = bytes.checked_add(n as u64)?;
+                bytes = bytes.checked_add(compact_upload::payload(n))?;
+                old_words = old_words.checked_add((n/4) as u64)?;
             } else {
                 plan.runs.push((a,at,n));
                 at = at.checked_add((n as u64).next_multiple_of(16))?;
             }
         }
         let headers = at;
-        at = at.checked_add(u64::from(count)*16)?.checked_add(bytes.next_multiple_of(16))?;
-        legacy_bytes = legacy_bytes.checked_add(bytes*2)?;
-        payload_bytes = payload_bytes.checked_add(bytes)?;
+        at = at.checked_add((u64::from(count)*compact_upload::HEADER + bytes).next_multiple_of(16))?;
         total_packets = total_packets.checked_add(u64::from(count))?;
         plan.copies.push(Copy { runs_start:first, runs_len:plan.runs.len()-first,
             pairs:(headers,count), extra:(0,0) });
     }
     // Only select when the new ABI actually removes work without increasing
     // the snapshot's byte count, and the entire submission fits in one take.
-    if total_packets == 0 || payload_bytes + total_packets*16 > legacy_bytes
-        || at > u64::from(u32::MAX) || most().is_some_and(|cap| at > cap) { return None; }
+    if total_packets == 0 || at > compact_upload::LIMIT || most().is_some_and(|cap| at > cap) { return None; }
     let memory = memory(host, at)?;
     plan.compact = true;
     for ((shadow,ranges),copy) in dirty.iter().zip(&plan.copies) {
         let (from,title) = side(shadow);
-        let mut copy_bytes = |a:usize,dst:u64,n:usize| {
+        let copy_bytes = |a:usize,dst:u64,n:usize| {
             // SAFETY: all ranges belong to this mapped shadow; the staging
             // memory is exclusively owned and the complete layout was sized above.
             unsafe {
@@ -1246,16 +1222,25 @@ fn take_compact(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::Di
         };
         for &(a,dst,n) in plan.copy_runs(copy) { copy_bytes(a,dst,n); }
         let (header,count) = copy.pairs;
-        let mut payload = header + u64::from(count)*16;
+        let mut payload = header + u64::from(count)*compact_upload::HEADER;
         let mut packet = 0u64;
         for &(a,b) in ranges.iter() {
             let n = b-a;
             if n == 0 || !short(a,n) { continue; }
-            let h = [a as u32,payload as u32,(n/4) as u32,0];
-            // SAFETY: header is 16-byte aligned, within this exclusive snapshot.
-            unsafe { ((memory.data + (header+packet*16) as usize) as *mut [u32;4]).write(h); }
-            copy_bytes(a,payload,n);
-            payload += n as u64;
+            let word = if n==4 {
+                // A single changed word needs no separate payload.
+                let mut word = [0u8;4];
+                unsafe {
+                    if let Some(shadow)=title { shadow.read_side(a,word.as_mut_ptr(),4); }
+                    else { std::ptr::copy_nonoverlapping((from+a) as *const u8,word.as_mut_ptr(),4); }
+                }
+                if title.is_some(){crate::shadow::sent_from_title(4);}
+                u32::from_le_bytes(word)
+            } else {0};
+            let h = compact_upload::header(a,n,payload,word).expect("validated compact layout");
+            // SAFETY: header is within the exclusive, pre-sized snapshot.
+            unsafe { ((memory.data + (header+packet*compact_upload::HEADER) as usize) as *mut [u32;2]).write(h); }
+            if n!=4 {copy_bytes(a,payload,n);payload += n as u64;}
             packet += 1;
         }
         debug_assert_eq!(packet,u64::from(count));
@@ -1263,7 +1248,7 @@ fn take_compact(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::Di
     static PACKETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static WORDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let before = PACKETS.fetch_add(total_packets,Ordering::Relaxed);
-    let words = WORDS.fetch_add(payload_bytes/4,Ordering::Relaxed)+payload_bytes/4;
+    let words = WORDS.fetch_add(old_words,Ordering::Relaxed)+old_words;
     let after = before+total_packets;
     if before==0 || after/1_000_000!=before/1_000_000 {
         tracing::info!(target:"stirling::native_transfer",packets=after,words,
@@ -1271,7 +1256,7 @@ fn take_compact(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::Di
     }
     STATS[0].fetch_add(plan.runs.iter().map(|r|r.2 as u64).sum::<u64>(),Ordering::Relaxed);
     STATS[1].fetch_add(plan.runs.len() as u64,Ordering::Relaxed);
-    STATS[2].fetch_add(payload_bytes/4,Ordering::Relaxed);
+    STATS[2].fetch_add(old_words,Ordering::Relaxed);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64,Ordering::Relaxed);
     Some(Own { memory, plan, used:at, copying:std::sync::Mutex::new(None) })
 }
@@ -1648,10 +1633,10 @@ impl Own {
                         let (at,count) = copy.pairs;
                         let mut done=0;
                         while done<count {
-                            let n=(count-done).min(D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION);
-                            let constants=[at as u32+done*16,n|0x80000000];
+                            let n=(count-done).min(64*D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION);
+                            let constants=[at as u32+done*8,n|0x80000000];
                             list.SetComputeRoot32BitConstants(0,2,constants.as_ptr().cast(),0);
-                            list.Dispatch(n,1,1);
+                            list.Dispatch(n.div_ceil(64),1,1);
                             done+=n;
                         }
                         continue;
