@@ -7,7 +7,7 @@ use std::sync::{Mutex,OnceLock};
 #[derive(Hash,Eq,PartialEq)]
 struct TableKey { mapping:u64, words:Vec<[u32;3]> }
 #[derive(Default)]
-struct Tables{frame:u64,keys:HashMap<TableKey,u64>}
+struct Tables{frame:u64,words:usize,keys:HashMap<TableKey,u64>}
 static TABLES:OnceLock<Mutex<Tables>>=OnceLock::new();
 static NEXT:AtomicU64=AtomicU64::new(1);
 #[derive(Default)]
@@ -23,12 +23,12 @@ impl LocalTables{
 }
 pub(crate) fn table_identity(frame:u64,mapping:u64,words:Vec<[u32;3]>)->u64{
     let mut t=TABLES.get_or_init(||Mutex::new(Tables::default())).lock().unwrap_or_else(|e|e.into_inner());
-    if t.frame!=frame{t.frame=frame;t.keys.clear();}
+    if t.frame!=frame{t.frame=frame;t.words=0;t.keys.clear();}
     if mapping&1!=0{return NEXT.fetch_add(1,Ordering::Relaxed);}
     let key=TableKey{mapping,words};
     if let Some(&id)=t.keys.get(&key){return id;}
     let id=NEXT.fetch_add(1,Ordering::Relaxed);
-    if t.keys.len()<32768 && key.words.len()<=256{t.keys.insert(key,id);}
+    if t.keys.len()<32768 && key.words.len()<=4096 && t.words+key.words.len()<=2_000_000{t.words+=key.words.len();t.keys.insert(key,id);}
     id
 }
 
@@ -189,6 +189,13 @@ pub(crate) fn sorted_block_range<T>(entries:&[(usize,T)],block:usize)->std::ops:
         assert_ne!(table_identity(900,3,vec![[1,2,3]]),table_identity(900,3,vec![[1,2,3]]));
         let mut local=LocalTables::default();let l=local.identity(&[[1,2,3]]);
         assert_eq!(l,local.identity(&[[1,2,3]]));local.clear();assert_ne!(l,local.identity(&[[1,2,3]]));
+    }
+    #[test]fn large_table_identity_is_exact() {
+        let mut a=Tables::default();let words=vec![[1,2,3];258];
+        a.keys.insert(TableKey{mapping:2,words:words.clone()},7);
+        assert_eq!(a.keys.get(&TableKey{mapping:2,words:words.clone()}),Some(&7));
+        let mut changed=words;changed[257][2]=4;
+        assert_eq!(a.keys.get(&TableKey{mapping:2,words:changed}),None);
     }
     #[test]fn state_change_stream_preserves_distinct_slots_and_values(){
         let mut s=StateChanges::default();

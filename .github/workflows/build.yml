@@ -2,8 +2,14 @@ name: Windows x64 release
 on:
   push:
     branches: [main, aggressive-performance-v2, event-driven-renderer]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
   pull_request:
     branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
   workflow_dispatch:
     inputs:
       profile:
