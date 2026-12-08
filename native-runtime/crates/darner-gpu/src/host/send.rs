@@ -1202,7 +1202,7 @@ fn take_compact(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::Di
     }
     // Only select when the new ABI actually removes work without increasing
     // the snapshot's byte count, and the entire submission fits in one take.
-    if total_packets == 0 || at > compact_upload::LIMIT || most().is_some_and(|cap| at > cap) { return None; }
+    if total_packets == 0 || old_words==total_packets || at > compact_upload::LIMIT || most().is_some_and(|cap| at > cap) { return None; }
     let memory = memory(host, at)?;
     plan.compact = true;
     for ((shadow,ranges),copy) in dirty.iter().zip(&plan.copies) {

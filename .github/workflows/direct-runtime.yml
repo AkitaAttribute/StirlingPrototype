@@ -2,6 +2,10 @@ name: Stirling direct-source game runtime
 on:
   push:
     branches: [event-driven-renderer]
+    paths:
+      - 'native-runtime/**'
+      - 'independent/**'
+      - '.github/workflows/direct-runtime.yml'
   workflow_dispatch:
 permissions:
   contents: read
@@ -9,47 +13,23 @@ concurrency:
   group: direct-runtime-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  source:
-    if: github.ref_name == 'event-driven-renderer'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    outputs:
-      revision: ${{ steps.commit.outputs.revision }}
+  contracts:
+    runs-on: windows-2022
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: Check for direct source
-        id: exists
+      - name: Portable exact-run ABI and synthetic differential tests
+        shell: pwsh
         run: |
-          if test -f native-runtime/Cargo.lock; then
-            echo "import=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "import=true" >> "$GITHUB_OUTPUT"
-          fi
-      - name: One-time compatibility source import
-        if: steps.exists.outputs.import == 'true'
-        uses: actions/checkout@v4
-        with:
-          repository: tyr0nsur/Darner
-          ref: 75441c1b5a84ecfe1592ec11eb3f789fc47c50ec
-          path: import-source
-          persist-credentials: false
-      - name: Freeze integrated code into the repository
-        id: commit
-        shell: bash
-        run: |
-          set -euo pipefail
-          if test "${{ steps.exists.outputs.import }}" = true; then
-            python ci/import_runtime.py import-source
-            git add -f native-runtime
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git commit -m "Import integrated compatibility source and live compact GPU transfer path"
-            git push origin HEAD:refs/heads/event-driven-renderer
-          fi
-          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          rustc +stable --edition=2024 -O --test native-runtime/crates/darner-gpu/src/host/send/compact_upload.rs -o compact-tests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./compact-tests.exe --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - run: cmake -S independent -B build -A x64
+      - run: cmake --build build --config Release --parallel
+      - run: ctest --test-dir build -C Release --verbose
   game:
-    needs: source
+    needs: contracts
     runs-on: windows-2022
     timeout-minutes: 60
     env:
@@ -60,8 +40,6 @@ jobs:
       CARGO_INCREMENTAL: 1
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.source.outputs.revision }}
       - run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
       - uses: actions/cache@v4
         with:
@@ -69,7 +47,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             native-runtime/target
-          key: stirling-direct-v1-${{ runner.os }}-${{ hashFiles('native-runtime/Cargo.lock') }}-${{ needs.source.outputs.revision }}
+          key: stirling-direct-v1-${{ runner.os }}-${{ hashFiles('native-runtime/Cargo.lock') }}-${{ github.sha }}
           restore-keys: |
             stirling-direct-v1-${{ runner.os }}-${{ hashFiles('native-runtime/Cargo.lock') }}-
       - name: Compile direct-source game runtime

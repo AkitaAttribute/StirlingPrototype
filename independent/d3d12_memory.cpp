@@ -5,6 +5,8 @@
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 #include <string_view>
+#include <fstream>
+#include <iterator>
 namespace stirling::native {
 using Microsoft::WRL::ComPtr;
 static void check(HRESULT hr,const char* message) {
@@ -173,12 +175,80 @@ public:
         void* p=nullptr;D3D12_RANGE bytes{0,page_bytes};check(readback_->Map(0,&bytes,&p),"readback map");
         std::memcpy(out.data(),p,page_bytes);D3D12_RANGE no_write{0,0};readback_->Unmap(0,&no_write);
     }
+    void validate_live_scatter(const char* file){
+        std::ifstream f(file,std::ios::binary);
+        if(!f)throw std::runtime_error("cannot open live scatter shader");
+        std::string code_text((std::istreambuf_iterator<char>(f)),std::istreambuf_iterator<char>());
+        ComPtr<ID3DBlob> code,errors;
+        auto hr=D3DCompile(code_text.data(),code_text.size(),file,nullptr,nullptr,"main","cs_5_1",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&errors);
+        if(FAILED(hr)&&errors)std::cerr<<static_cast<const char*>(errors->GetBufferPointer())<<'\n';
+        check(hr,"live scatter compile");
+        ComPtr<ID3D12RootSignature> root;
+        check(device_->CreateRootSignature(0,code->GetBufferPointer(),code->GetBufferSize(),IID_PPV_ARGS(&root)),"live scatter root");
+        D3D12_COMPUTE_PIPELINE_STATE_DESC ps{};
+        ps.pRootSignature=root.Get();ps.CS={code->GetBufferPointer(),code->GetBufferSize()};
+        ComPtr<ID3D12PipelineState> pipeline;
+        check(device_->CreateComputePipelineState(&ps,IID_PPV_ARGS(&pipeline)),"live scatter pipeline");
+        Page initial{};initial.fill(0xA5);
+        std::vector<Update> zero;
+        for(uint32_t i=0;i<pages_;++i)zero.push_back({i,&initial});
+        upload(zero);
+        std::vector<uint8_t> expected(size_t(pages_)*page_bytes,0xA5);
+        constexpr uint32_t count=1500,header_at=16;
+        uint32_t payload=header_at+count*8, dest=4;
+        auto& slot=begin();
+        auto store=[&](uint32_t at,uint32_t x){std::memcpy(slot.mapped+at,&x,4);};
+        for(uint32_t i=0;i<count;++i){
+            uint32_t words=i%64+1,n=words*4;
+            require(size_t(dest)+n<=expected.size(),"scatter test destination");
+            for(uint32_t j=0;j<n;++j)expected[dest+j]=uint8_t(i*13+j*71);
+            if(words==1){
+                uint32_t value=0;std::memcpy(&value,expected.data()+dest,4);
+                store(header_at+i*8,dest|1);store(header_at+i*8+4,value);
+            }else{
+                store(header_at+i*8,dest);store(header_at+i*8+4,(payload/4)|((words-1)<<26));
+                std::memcpy(slot.mapped+payload,expected.data()+dest,n);payload+=n;
+            }
+            dest+=n+4;
+        }
+        auto run=[&](Slot& s,uint32_t at,uint32_t records,bool compact){
+            uint32_t c[]={at,records|(compact?0x80000000u:0)};
+            s.list->SetComputeRootSignature(root.Get());
+            s.list->SetPipelineState(pipeline.Get());
+            s.list->SetComputeRoot32BitConstants(0,2,c,0);
+            s.list->SetComputeRootShaderResourceView(1,s.upload->GetGPUVirtualAddress());
+            s.list->SetComputeRootUnorderedAccessView(2,arena_->GetGPUVirtualAddress());
+            s.list->Dispatch((records+63)/64,1,1);
+            D3D12_RESOURCE_BARRIER b{};b.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;b.UAV.pResource=arena_.Get();
+            s.list->ResourceBarrier(1,&b);end(s);
+        };
+        // Nonzero header offset, partial last workgroup, then legacy pairs.
+        // Both submissions are fence-owned and ordered on the same queue.
+        run(slot,header_at,count,true);
+        auto& old=begin();
+        const uint32_t legacy_offsets[]={0,4,12};
+        for(uint32_t i=0;i<3;++i){
+            uint32_t value=0x78563412u+i;
+            std::memcpy(old.mapped+i*8,&legacy_offsets[i],4);
+            std::memcpy(old.mapped+i*8+4,&value,4);
+            std::memcpy(expected.data()+legacy_offsets[i],&value,4);
+        }
+        run(old,0,3,false);
+        for(uint32_t id=0;id<pages_;++id){
+            Page actual{};read(id,actual);
+            require(std::equal(actual.begin(),actual.end(),expected.begin()+size_t(id)*page_bytes),"live scatter byte divergence");
+        }
+        std::cout<<"PASS actual live scatter shader: "<<count<<" compact packets, 3 legacy pairs, all 64 widths and unchanged guard bytes\n";
+    }
     void report(){wait(issued_);std::cout<<"Native queue submissions="<<submits_<<" GPU dispatches="<<dispatches_<<" blocking fence waits="<<waits_<<'\n';}
 };
 }
 int main(int argc,char** argv){
     using namespace stirling::native;
     try{
+        if(argc==3 && std::string_view(argv[1])=="--warp-scatter"){
+            D3DMemory gpu(64,true);gpu.validate_live_scatter(argv[2]);return 0;
+        }
         if(argc!=2 || (std::string_view(argv[1])!="--warp" && std::string_view(argv[1])!="--hardware")){
             std::cout<<"Independent Stirling memory runtime. Guest title execution is not implemented.\nUsage: --warp | --hardware\n";
             return argc==1?0:2;
