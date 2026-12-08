@@ -1,19 +1,13 @@
-# StirlingPrototype
+# StirlingPrototype — independent renderer development
 
-Independent graphics-memory compatibility research for Windows x64, Intel CPUs and NVIDIA GPUs.
+The event-driven-renderer branch no longer builds Darner or applies its source overlay. The previous integrated game executable is retained in Git history, not advertised as the new runtime. The independent target is native C++20 and Direct3D 12.
 
-Download the single executable from a successful Actions build, place it alongside the executable in your own game directory, and double-click it. No arguments, environment variables or alternate builds are required. Startup and runtime logs named stirling-*.log are written beside StirlingPrototype.exe automatically. The ten most recent Stirling logs are retained; logs from other programs are not rotated.
+The first independently executable subsystem is explicit physical page ownership with dirty-event accumulation, native GPU scatter updates, fence-owned persistent staging, and readback only for explicit CPU access to GPU-owned pages. The native executable runs real D3D12 compute and validates output; it is **not a game launcher**. No guest executable loader, Xbox ABI/HLE, guest shader translator, or general title graphics command translation is integrated yet. Consequently no game FPS or CPU-use improvement is claimed.
 
-The performance overlay starts visible. Press F3 in the game window to hide or restore it. It shows rendered FPS, frame time, 99th-percentile frame time, 1% low FPS, CPU and GPU timing, memory usage, shader compilation, and frame-generation information. Tail metrics use the last completed reporting window; they are also written to the normal runtime log.
-
-The runtime uses a pinned Darner dependency with an independent source overlay and automatic adaptive transfer pacing. Existing Stirling C++ memory and native Direct3D 12 validation remain separate compatibility gates while the live renderer is migrated. Runtime execution and performance have not yet been verified with a title or physical NVIDIA hardware.
-
-For independent C++ prototype tests:
-
-    cmake -S . -B build -A x64
+Build:
+    cmake -S independent -B build -A x64
     cmake --build build --config Release
-    ctest --test-dir build -C Release --output-on-failure
+    ctest --test-dir build -C Release --verbose
+    build/Release/StirlingNative.exe --hardware
 
-The CMake output is a diagnostic executable, not the game runtime. The Actions artifact is the integrated runtime only.
-
-See [runtime integration](docs/runtime-integration.md) and [compatibility contract](docs/compatibility.md).
+The Windows build also supports --warp for the software D3D12 contract. The portable core test builds on Linux. See [independent memory architecture](independent/README.md). Legacy source and test infrastructure are retained for historical comparison; the active branch does not ship their executable as a new independent game runtime.

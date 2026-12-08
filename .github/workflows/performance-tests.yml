@@ -78,6 +78,7 @@ jobs:
           name: windows-measurements
           path: results/
   runtime-regressions:
+    if: github.ref_name != 'event-driven-renderer'
     strategy:
       fail-fast: false
       matrix:

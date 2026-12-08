@@ -1,7 +1,7 @@
 name: Windows x64 release
 on:
   push:
-    branches: [main, aggressive-performance-v2, event-driven-renderer]
+    branches: [main, aggressive-performance-v2]
     paths-ignore:
       - '**/*.md'
       - 'docs/**'
@@ -28,7 +28,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   build:
-    if: github.ref_name != 'performance-regression-tests' && github.head_ref != 'performance-regression-tests'
+    if: github.ref_name != 'event-driven-renderer' && github.ref_name != 'performance-regression-tests' && github.head_ref != 'performance-regression-tests'
     runs-on: windows-2022
     timeout-minutes: 60
     env:
@@ -110,7 +110,7 @@ jobs:
             upstream-runtime/target/stirling-build-report.json
           if-no-files-found: warn
   compatibility:
-    if: github.ref_name != 'performance-regression-tests' && github.head_ref != 'performance-regression-tests'
+    if: github.ref_name != 'event-driven-renderer' && github.ref_name != 'performance-regression-tests' && github.head_ref != 'performance-regression-tests'
     runs-on: windows-2022
     timeout-minutes: 15
     steps:
