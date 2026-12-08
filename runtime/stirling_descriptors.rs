@@ -169,9 +169,11 @@ impl Sample{
     pub(crate) fn drop_rate(self)->f64{1000.0*self.drops/(self.draws+self.drops).max(1.0)}
     pub(crate) fn refusal_rate(self)->f64{self.refusals as f64/self.frames.max(1.0)}
     fn better(self,other:Self)->bool{
-        let a=((self.drop_rate()*10.0).round() as u64,(self.refusal_rate()*10.0).round() as u64);
-        let b=((other.drop_rate()*10.0).round() as u64,(other.refusal_rate()*10.0).round() as u64);
-        a<b || (a==b && self.fps()>other.fps()*1.02)
+        // Never round a nonzero failure rate into a tie with a clean run.
+        // Compare correctness proxies first; apply hysteresis only to FPS.
+        let quality=self.drop_rate().total_cmp(&other.drop_rate())
+            .then_with(||self.refusal_rate().total_cmp(&other.refusal_rate()));
+        quality.is_lt() || (quality.is_eq() && self.fps()>other.fps()*1.02)
     }
 }
 struct Trial {
@@ -261,6 +263,21 @@ mod adaptive_tests{
                 if let Some(a)=result{assert!(taken[a as usize..(a+n) as usize].iter().all(|x|!*x));taken[a as usize..(a+n) as usize].fill(true);held.push((a,n));cursor=(a+n)%4096;}
             }
         }
+    }
+    #[test]fn rare_failures_cannot_be_rounded_away_by_faster_fps(){
+        let clean=Sample{seconds:300.0,frames:3000.0,draws:3_000_000.0,drops:0.0,refusals:0};
+        let fast=Sample{frames:12000.0,draws:12_000_000.0,..clean};
+        let rare_drop=Sample{drops:1.0,..fast};
+        let rare_refusal=Sample{refusals:1,..fast};
+        assert!(clean.better(rare_drop));assert!(!rare_drop.better(clean));
+        assert!(clean.better(rare_refusal));assert!(!rare_refusal.better(clean));
+        assert!(fast.better(clean));
+        let near=Sample{frames:3030.0,draws:3_030_000.0,..clean};
+        assert!(!near.better(clean));
+        // Normalize by workload rather than comparing absolute counts.
+        let low_rate=Sample{drops:2.0,..fast};
+        let high_rate=Sample{drops:1.0,..clean};
+        assert!(low_rate.better(high_rate));
     }
     #[test]fn evaluates_every_five_minutes_and_prioritizes_correctness(){
         let mut t=Trial::new(Strategy::BestSlab);
