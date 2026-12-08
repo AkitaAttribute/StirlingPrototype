@@ -942,6 +942,7 @@ impl Drop for PlanBuffers {
 #[derive(Default)]
 struct TakeScratch {
     chunk_plans: Vec<(usize, usize, usize, u64)>,
+    compact_chunks: Vec<compact_upload::Chunk>,
     moves: Vec<(usize, usize, usize)>,
     copy_pieces: Vec<(usize, usize, usize)>,
     copy_tasks: Vec<(usize, usize)>,
@@ -950,6 +951,8 @@ struct TakeScratch {
 impl TakeScratch {
     fn reset(&mut self) {
         self.chunk_plans.clear();
+        self.compact_chunks.clear();
+        if self.compact_chunks.capacity()>MAX_SCRATCH_CAP {self.compact_chunks=Vec::new();}
         self.moves.clear();
         self.copy_pieces.clear();
         self.copy_tasks.clear();
@@ -978,6 +981,7 @@ impl TakeScratchGuard {
     fn take() -> Self {
         let mut s = TAKE_SCRATCH.with(|c| c.take()).unwrap_or_default();
         s.chunk_plans.clear();
+        s.compact_chunks.clear();
         s.moves.clear();
         s.copy_pieces.clear();
         s.copy_tasks.clear();
@@ -1176,6 +1180,11 @@ pub(super) fn compact_enabled() -> bool {
     })
 }
 
+fn compact_parallel()->bool{
+    static ON:OnceLock<bool>=OnceLock::new();
+    *ON.get_or_init(||std::env::var_os("STIRLING_COMPACT_PARALLEL").is_none_or(|v|v!="0"))
+}
+
 /// Exact-run transfer path. The GPU reconstructs per-word addresses, while
 /// the host copies each contiguous run in bulk. No changes to guest shader ABI.
 /// Unaligned writes remain native byte copies; widening a CPU write over a
@@ -1185,78 +1194,122 @@ fn take_compact(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::Di
     if split2::check() { return None; }
     pass(host)?;
     let began = std::time::Instant::now();
+    let mut scratch=TakeScratchGuard::take();
     let mut plan = PlanBuffers::take();
     let mut at = 0u64;
     let mut old_words = 0u64;
     let mut total_packets = 0u64;
-    for (_, ranges) in dirty {
+    for (resource,(_,ranges)) in dirty.iter().enumerate() {
         let first = plan.runs.len();
-        let mut count = 0u32;
-        let mut bytes = 0u64;
-        for &(a,b) in ranges.iter() {
-            let n = b.checked_sub(a)?;
-            if n == 0 { continue; }
-            if short(a,n) {
-                u32::try_from(b).ok()?;
-                count = count.checked_add(1)?;
-                bytes = bytes.checked_add(compact_upload::payload(n))?;
-                old_words = old_words.checked_add((n/4) as u64)?;
-            } else {
-                plan.runs.push((a,at,n));
-                at = at.checked_add((n as u64).next_multiple_of(16))?;
+        let mut cursor=compact_upload::Cursor::default();
+        // Compute disjoint header/payload intervals in the existing plan
+        // walk. A hot copy with many ranges is spread across worker lanes.
+        for (block,part) in ranges.chunks(compact_upload::CHUNK_RANGES).enumerate(){
+            let before=cursor;
+            for &(a,b) in part{
+                let n=b.checked_sub(a)?;
+                if n==0{continue;}
+                if short(a,n){
+                    u32::try_from(b).ok()?;
+                    cursor.add(n)?;
+                    old_words=old_words.checked_add((n/4) as u64)?;
+                }else{
+                    plan.runs.push((a,at,n));
+                    at=at.checked_add((n as u64).next_multiple_of(16))?;
+                }
+            }
+            if cursor.packets!=before.packets{
+                let start=block*compact_upload::CHUNK_RANGES;
+                scratch.0.compact_chunks.push(compact_upload::Chunk{
+                    resource,start,end:start+part.len(),begin:before,finish:cursor
+                });
             }
         }
-        let headers = at;
-        at = at.checked_add((u64::from(count)*compact_upload::HEADER + bytes).next_multiple_of(16))?;
-        total_packets = total_packets.checked_add(u64::from(count))?;
-        plan.copies.push(Copy { runs_start:first, runs_len:plan.runs.len()-first,
-            pairs:(headers,count), extra:(0,0) });
+        let headers=at;
+        at=at.checked_add((u64::from(cursor.packets)*compact_upload::HEADER+cursor.bytes).next_multiple_of(16))?;
+        total_packets=total_packets.checked_add(u64::from(cursor.packets))?;
+        plan.copies.push(Copy{runs_start:first,runs_len:plan.runs.len()-first,
+            pairs:(headers,cursor.packets),extra:(0,0)});
     }
     // Only select when the new ABI actually removes work without increasing
     // the snapshot's byte count, and the entire submission fits in one take.
     if total_packets == 0 || old_words==total_packets || at > compact_upload::LIMIT || most().is_some_and(|cap| at > cap) { return None; }
     let memory = memory(host, at)?;
     plan.compact = true;
-    for ((shadow,ranges),copy) in dirty.iter().zip(&plan.copies) {
-        let (from,title) = side(shadow);
-        let copy_bytes = |a:usize,dst:u64,n:usize| {
-            // SAFETY: all ranges belong to this mapped shadow; the staging
-            // memory is exclusively owned and the complete layout was sized above.
-            unsafe {
-                let target = (memory.data + dst as usize) as *mut u8;
-                if let Some(shadow) = title {
-                    shadow.read_side(a,target,n);
-                    crate::shadow::sent_from_title(n as u64);
-                } else {
-                    std::ptr::copy_nonoverlapping((from+a) as *const u8,target,n);
-                }
-            }
-        };
-        for &(a,dst,n) in plan.copy_runs(copy) { copy_bytes(a,dst,n); }
-        let (header,count) = copy.pairs;
-        let mut payload = header + u64::from(count)*compact_upload::HEADER;
-        let mut packet = 0u64;
-        for &(a,b) in ranges.iter() {
-            let n = b-a;
-            if n == 0 || !short(a,n) { continue; }
-            let word = if n==4 {
-                // A single changed word needs no separate payload.
-                let mut word = [0u8;4];
-                unsafe {
-                    if let Some(shadow)=title { shadow.read_side(a,word.as_mut_ptr(),4); }
-                    else { std::ptr::copy_nonoverlapping((from+a) as *const u8,word.as_mut_ptr(),4); }
-                }
-                if title.is_some(){crate::shadow::sent_from_title(4);}
-                u32::from_le_bytes(word)
-            } else {0};
-            let h = compact_upload::header(a,n,payload,word).expect("validated compact layout");
-            // SAFETY: header is within the exclusive, pre-sized snapshot.
-            unsafe { ((memory.data + (header+packet*compact_upload::HEADER) as usize) as *mut [u32;2]).write(h); }
-            if n!=4 {copy_bytes(a,payload,n);payload += n as u64;}
-            packet += 1;
+    let into=memory.data;
+    let TakeScratch{compact_chunks,moves,copy_pieces,copy_tasks,..}=&mut scratch.0;
+    let mut title_bytes=0u64;
+    for (i,copy) in plan.copies.iter().enumerate(){
+        let (from,title)=side(&dirty[i].0);
+        for &(a,dst,n) in plan.copy_runs(copy){
+            if let Some(shadow)=title{
+                // SAFETY: the same immutable snapshot contract as fill().
+                unsafe{shadow.read_side(a,(into+dst as usize) as *mut u8,n);}
+                title_bytes+=n as u64;
+            }else{moves.push((from+a,into+dst as usize,n));}
         }
-        debug_assert_eq!(packet,u64::from(count));
     }
+    if title_bytes!=0{crate::shadow::sent_from_title(title_bytes);}
+    pack_copy_tasks_into(moves,copy_pieces,copy_tasks);
+    let scatter=|i:usize|{
+        let job=compact_chunks[i];
+        let (shadow,ranges)=&dirty[job.resource];
+        let (from,title)=side(shadow);
+        let (header,count)=plan.copies[job.resource].pairs;
+        let mut packet=u64::from(job.begin.packets);
+        let mut payload=header+u64::from(count)*compact_upload::HEADER+job.begin.bytes;
+        let mut title_bytes=0u64;
+        for &(a,b) in &ranges[job.start..job.end]{
+            let n=b-a;
+            if n==0||!short(a,n){continue;}
+            let dst=(into+payload as usize) as *mut u8;
+            let word=if n==4{
+                let mut word=[0u8;4];
+                // SAFETY: a validated exact dirty range from the held source.
+                unsafe{
+                    if let Some(shadow)=title{shadow.read_side(a,word.as_mut_ptr(),4);}
+                    else{std::ptr::copy_nonoverlapping((from+a) as *const u8,word.as_mut_ptr(),4);}
+                }
+                u32::from_le_bytes(word)
+            }else{
+                // SAFETY: prefix planning assigns disjoint payload slices
+                // to every worker, and the snapshot remains exclusively held.
+                unsafe{
+                    if let Some(shadow)=title{shadow.read_side(a,dst,n);}
+                    else{std::ptr::copy_nonoverlapping((from+a) as *const u8,dst,n);}
+                }
+                0
+            };
+            let h=compact_upload::header(a,n,payload,word).expect("validated compact layout");
+            // SAFETY: each chunk owns disjoint aligned header slots.
+            unsafe{((into+(header+packet*compact_upload::HEADER) as usize) as *mut [u32;2]).write(h);}
+            if title.is_some(){title_bytes+=n as u64;}
+            payload+=compact_upload::payload(n);
+            packet+=1;
+        }
+        debug_assert_eq!(packet,u64::from(job.finish.packets));
+        debug_assert_eq!(payload,header+u64::from(count)*compact_upload::HEADER+job.finish.bytes);
+        if title_bytes!=0{crate::shadow::sent_from_title(title_bytes);}
+    };
+    let scatter_count=compact_chunks.len();
+    let tasks=scatter_count+copy_tasks.len();
+    let work=|i:usize|{
+        if i<scatter_count{scatter(i);}
+        else{
+            let (lo,hi)=copy_tasks[i-scatter_count];
+            for &(from,to,n) in &copy_pieces[lo..hi]{
+                // SAFETY: planned long-run regions do not overlap any
+                // packet header or payload, or one another.
+                unsafe{std::ptr::copy_nonoverlapping(from as *const u8,to as *mut u8,n);}
+            }
+        }
+    };
+    // Same joined worker pool and source lifetime used by legacy fill().
+    // No additional submission thread or background copy survives the take.
+    if tasks>1 && compact_parallel(){crate::land::each_under(tasks,&work);}
+    else{for i in 0..tasks{work(i);}}
+    static TASKS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+    TASKS.fetch_add(tasks as u64,Ordering::Relaxed);
     static PACKETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static WORDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let before = PACKETS.fetch_add(total_packets,Ordering::Relaxed);
@@ -1264,7 +1317,8 @@ fn take_compact(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::Di
     let after = before+total_packets;
     if before==0 || after/1_000_000!=before/1_000_000 {
         tracing::info!(target:"stirling::native_transfer",packets=after,words,
-            cpu_word_records_avoided=words.saturating_sub(after),"compact exact-run GPU uploads");
+            cpu_word_records_avoided=words.saturating_sub(after),
+            packing_tasks=TASKS.load(Ordering::Relaxed),parallel=compact_parallel(),"compact exact-run GPU uploads");
     }
     STATS[0].fetch_add(plan.runs.iter().map(|r|r.2 as u64).sum::<u64>(),Ordering::Relaxed);
     STATS[1].fetch_add(plan.runs.len() as u64,Ordering::Relaxed);

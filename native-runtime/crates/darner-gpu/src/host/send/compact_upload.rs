@@ -2,6 +2,23 @@
 //! record. Single words are inline; longer payloads are contiguous snapshots.
 pub(crate) const LIMIT: u64 = 1 << 28;
 pub(crate) const HEADER: u64 = 8;
+pub(crate) const CHUNK_RANGES:usize=256;
+/// Prefix counts give each independent worker disjoint header and payload
+/// intervals without storing a second per-range packet plan.
+#[derive(Clone,Copy,Default,Debug,PartialEq,Eq)]
+pub(crate) struct Cursor{pub(crate) packets:u32,pub(crate) bytes:u64}
+impl Cursor{
+    pub(crate) fn add(&mut self,n:usize)->Option<()>{
+        let packets=self.packets.checked_add(1)?;
+        let bytes=self.bytes.checked_add(payload(n))?;
+        self.packets=packets;self.bytes=bytes;Some(())
+    }
+}
+#[derive(Clone,Copy)]
+pub(crate) struct Chunk{
+    pub(crate) resource:usize,pub(crate) start:usize,pub(crate) end:usize,
+    pub(crate) begin:Cursor,pub(crate) finish:Cursor,
+}
 pub(crate) const PAYLOAD_MASK: u32 = (1 << 26) - 1;
 pub(crate) const INLINE: u32 = 1;
 
@@ -31,6 +48,44 @@ mod tests {
             let n=((packet[1]>>26)+1) as usize*4;
             dest[at..at+n].copy_from_slice(&source[from..from+n]);
         }
+    }
+    #[test]
+    fn parallel_prefix_packets_match_sequential_encoding() {
+        // Mixed short, long, zero and unaligned ranges; one large resource
+        // split into many lanes, then encoded in reverse order to model
+        // arbitrary independent worker completion.
+        let mut ranges=Vec::new();let mut pos=0usize;
+        for i in 0..262117usize {
+            let n=if i%19==0{0}else if i%17==0{260}else if i%13==0{3}else{4*(1+i%15)};
+            ranges.push((pos,n));pos+=(n+7)&!3;
+        }
+        let data:Vec<u8>=(0..pos).map(|i|(i*71)as u8).collect();
+        let mut c=Cursor::default();let mut jobs=Vec::new();
+        for (i,part) in ranges.chunks(CHUNK_RANGES).enumerate(){
+            let begin=c;
+            for &(a,n) in part{if short(a,n){c.add(n).unwrap();}}
+            if c.packets!=begin.packets{jobs.push(Chunk{resource:0,start:i*CHUNK_RANGES,end:i*CHUNK_RANGES+part.len(),begin,finish:c});}
+        }
+        let headers=c.packets as usize*8;
+        let mut encoded=vec![0u8;headers+c.bytes as usize];
+        let mut expected=vec![0u8;encoded.len()];
+        let pack=|out:&mut[u8],ranges:&[(usize,usize)],begin:Cursor,finish:Cursor|{
+            let mut packet=begin.packets as usize;let mut dst=headers+begin.bytes as usize;
+            for &(a,n) in ranges{
+                if !short(a,n){continue;}
+                let h=header(a,n,dst as u64,load(&data,a)).unwrap();
+                out[packet*8..packet*8+4].copy_from_slice(&h[0].to_le_bytes());
+                out[packet*8+4..packet*8+8].copy_from_slice(&h[1].to_le_bytes());
+                if n!=4{out[dst..dst+n].copy_from_slice(&data[a..a+n]);dst+=n;}
+                packet+=1;
+            }
+            assert_eq!(packet,finish.packets as usize);
+            assert_eq!(dst,headers+finish.bytes as usize);
+        };
+        pack(&mut expected,&ranges,Cursor::default(),c);
+        for j in jobs.iter().rev(){pack(&mut encoded,&ranges[j.start..j.end],j.begin,j.finish);}
+        assert_eq!(encoded,expected);
+        println!("parallel compact prefix: {} disjoint chunks, {} packets",jobs.len(),c.packets);
     }
     #[test]
     fn exact_packet_boundaries() {
