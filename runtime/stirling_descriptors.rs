@@ -22,9 +22,22 @@ impl FreeSlots {
     /// allocation moves; the size index avoids scanning fragmented heaps.
     pub(crate) fn allocate(&mut self,_cursor:u32,n:u32)->Option<u32>{
         if n==0||n>self.len{return None;}
-        let &(size,a)=self.sizes.range((n,0)..).next()?;
-        let b=a+size;
-        self.remove(a,b);self.add(a+n,b);Some(a)
+        self.allocate_mode(0,n,Strategy::BestSlab)
+    }
+    /// All strategies use the same directory; no live allocation moves.
+    pub(crate) fn allocate_mode(&mut self,cursor:u32,n:u32,mode:Strategy)->Option<u32>{
+        if n==0||n>self.len{return None;}
+        let (a,b,first)=match mode {
+            Strategy::NextExact=>{
+                let crossing=self.spans.range(..=cursor).next_back()
+                    .and_then(|(&a,&b)|(b.saturating_sub(cursor)>=n).then_some((a,b,cursor)));
+                crossing.or_else(||self.spans.range(cursor..).find_map(|(&a,&b)|(b-a>=n).then_some((a,b,a))))
+                    .or_else(||self.spans.range(..cursor).find_map(|(&a,&b)|(b-a>=n).then_some((a,b,a))))?
+            }
+            Strategy::FirstExact=>self.spans.iter().find_map(|(&a,&b)|(b-a>=n).then_some((a,b,a)))?,
+            _=>{let &(size,a)=self.sizes.range((n,0)..).next()?;(a,a+size,a)}
+        };
+        self.remove(a,b);self.add(a,first);self.add(first+n,b);Some(first)
     }
     pub(crate) fn release(&mut self,at:u32,n:u32)->u32{
         let end=at.saturating_add(n).min(self.len);
@@ -132,4 +145,132 @@ impl<T> FenceRetire<T>{
     assert_eq!(q.completed(10),Vec::<i32>::new());assert_eq!(q.completed(u64::MAX),Vec::<i32>::new());
     assert_eq!(q.completed(11),vec![1,2]);assert_eq!(q.first(),Some(15));
     assert_eq!(q.completed(14),Vec::<i32>::new());assert_eq!(q.completed(15),vec![3]);assert_eq!(q.first(),None);
+}
+
+ 
+/// Only placement and slab reservation are adaptive; ABI and fence lifetimes stay fixed.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+#[repr(u8)]
+pub(crate) enum Strategy { BestSlab=0, BestExact=1, NextExact=2, FirstExact=3, Bitmap=4 }
+impl Strategy {
+    const TRIALS:[Self;4]=[Self::BestSlab,Self::BestExact,Self::NextExact,Self::FirstExact];
+    fn from_index(i:u8)->Self{Self::TRIALS.get(i as usize).copied().unwrap_or(Self::Bitmap)}
+    pub(crate) fn name(self)->&'static str{match self {
+        Self::BestSlab=>"BEST+SLAB",Self::BestExact=>"BEST EXACT",Self::NextExact=>"NEXT EXACT",
+        Self::FirstExact=>"FIRST EXACT",Self::Bitmap=>"BITMAP",
+    }}
+}
+const WINDOW_SECONDS:f64=300.0;
+#[derive(Clone,Copy,Default,Debug)]
+pub(crate) struct Sample{pub seconds:f64,pub frames:f64,pub draws:f64,pub drops:f64,pub refusals:u64}
+impl Sample{
+    fn add(&mut self,s:Self){self.seconds+=s.seconds;self.frames+=s.frames;self.draws+=s.draws;self.drops+=s.drops;self.refusals=self.refusals.saturating_add(s.refusals);}
+    pub(crate) fn fps(self)->f64{self.frames/self.seconds.max(0.001)}
+    pub(crate) fn drop_rate(self)->f64{1000.0*self.drops/(self.draws+self.drops).max(1.0)}
+    pub(crate) fn refusal_rate(self)->f64{self.refusals as f64/self.frames.max(1.0)}
+    fn better(self,other:Self)->bool{
+        let a=((self.drop_rate()*10.0).round() as u64,(self.refusal_rate()*10.0).round() as u64);
+        let b=((other.drop_rate()*10.0).round() as u64,(other.refusal_rate()*10.0).round() as u64);
+        a<b || (a==b && self.fps()>other.fps()*1.02)
+    }
+}
+struct Trial {
+    mode:Strategy, current:Sample, results:[Option<Sample>;4], windows:u64, challenger:usize, champion_turn:bool,
+}
+impl Trial {
+    fn new(mode:Strategy)->Self{Self{mode,current:Sample::default(),results:[None;4],windows:0,challenger:0,champion_turn:false}}
+    fn champion(&self)->Strategy{
+        let mut best=None::<(Strategy,Sample)>;
+        for (i,s) in self.results.iter().enumerate(){
+            if let Some(s)=s{if best.is_none_or(|(_,b)|s.better(b)){best=Some((Strategy::TRIALS[i],*s));}}
+        }
+        best.map_or(Strategy::BestSlab,|x|x.0)
+    }
+    fn advance(&mut self,s:Sample)->Option<Sample>{
+        self.current.add(s);
+        if self.current.seconds<WINDOW_SECONDS{return None;}
+        let measured=std::mem::take(&mut self.current);
+        self.results[self.mode as usize]=Some(measured);
+        self.windows+=1;
+        if let Some(i)=self.results.iter().position(Option::is_none){self.mode=Strategy::TRIALS[i];}
+        else if !self.champion_turn{self.mode=self.champion();self.champion_turn=true;}
+        else {
+            let best=self.champion();
+            loop{
+                let candidate=Strategy::TRIALS[self.challenger%4];self.challenger=(self.challenger+1)%4;
+                if candidate!=best{self.mode=candidate;break;}
+            }
+            self.champion_turn=false;
+        }
+        Some(measured)
+    }
+}
+use std::sync::{Mutex,OnceLock};
+use std::sync::atomic::{AtomicU8,AtomicU64,Ordering};
+struct Adaptive{active:AtomicU8,manual:bool,remaining:AtomicU64,trial:Mutex<Trial>,refused:AtomicU64}
+fn adaptive()->&'static Adaptive{
+    static A:OnceLock<Adaptive>=OnceLock::new();
+    A.get_or_init(||{
+        let forced=std::env::var("STIRLING_DESCRIPTOR_STRATEGY").ok();
+        let fixed=match forced.as_deref(){
+            Some("best-slab")=>Some(Strategy::BestSlab),Some("best-exact")=>Some(Strategy::BestExact),
+            Some("next-exact")=>Some(Strategy::NextExact),Some("first-exact")=>Some(Strategy::FirstExact),
+            _=>None,
+        };
+        let fixed=if std::env::var_os("DARNER_SLOTS_BITMAP").is_some_and(|v|v=="1"){Some(Strategy::Bitmap)}else{fixed};
+        let mode=fixed.unwrap_or(Strategy::BestSlab);
+        Adaptive{active:AtomicU8::new(mode as u8),manual:fixed.is_some(),remaining:AtomicU64::new(300),trial:Mutex::new(Trial::new(mode)),refused:AtomicU64::new(0)}
+    })
+}
+pub(crate) fn strategy()->Strategy{Strategy::from_index(adaptive().active.load(Ordering::Acquire))}
+pub(crate) fn status()->String{
+    let a=adaptive();let mode=strategy().name();
+    if a.manual{return format!("{mode} FIXED");}
+    let left=a.remaining.load(Ordering::Relaxed);
+    format!("{mode} {}:{:02}",left/60,left%60)
+}
+pub(crate) fn refused(){adaptive().refused.fetch_add(1,Ordering::Relaxed);}
+#[derive(Debug)]
+pub(crate) struct Report{pub used:Strategy,pub next:Strategy,pub interval:Sample,pub completed:Option<Sample>,pub remaining:u64,pub window:u64,pub scene:bool,pub manual:bool}
+pub(crate) fn observe(seconds:f64,frames:f64,draws_per_frame:f64,dropped_per_frame:f64)->Report{
+    let a=adaptive();let mut t=a.trial.lock().unwrap_or_else(|e|e.into_inner());
+    let used=t.mode;let interval=Sample{seconds,frames,draws:draws_per_frame*frames,drops:dropped_per_frame*frames,refusals:a.refused.swap(0,Ordering::Relaxed)};
+    let scene=draws_per_frame>=100.0 && frames>=1.0 && seconds.is_finite() && seconds>0.0 && seconds<=30.0;
+    let completed=if scene&&!a.manual{t.advance(interval)}else{None};
+    let remaining=(WINDOW_SECONDS-t.current.seconds).max(0.0).ceil() as u64;
+    a.remaining.store(remaining,Ordering::Relaxed);
+    a.active.store(t.mode as u8,Ordering::Release);
+    Report{used,next:t.mode,interval,completed,remaining,window:t.windows,scene,manual:a.manual}
+}
+#[cfg(test)]
+mod adaptive_tests{
+    use super::*;
+    #[test]fn live_switches_never_move_or_overlap_leases(){
+        let mut slots=FreeSlots::new(4096);let mut held:Vec<(u32,u32)>=Vec::new();let mut taken=[false;4096];let mut seed=5u64;let mut cursor=0;
+        for i in 0..16000{
+            seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            if !held.is_empty()&&seed&3==0{
+                let index=(seed>>16) as usize%held.len();
+                let (a,n)=held.swap_remove(index);
+                assert_eq!(slots.release(a,n),n);taken[a as usize..(a+n) as usize].fill(false);
+            }else{
+                let n=1+((seed>>32)%64) as u32;
+                let possible=taken.windows(n as usize).any(|w|w.iter().all(|x|!*x));
+                let result=slots.allocate_mode(cursor,n,Strategy::TRIALS[(i/97)%4]);
+                assert_eq!(result.is_some(),possible);
+                if let Some(a)=result{assert!(taken[a as usize..(a+n) as usize].iter().all(|x|!*x));taken[a as usize..(a+n) as usize].fill(true);held.push((a,n));cursor=(a+n)%4096;}
+            }
+        }
+    }
+    #[test]fn evaluates_every_five_minutes_and_prioritizes_correctness(){
+        let mut t=Trial::new(Strategy::BestSlab);
+        let sample=|seconds,frames,drops|Sample{seconds,frames,draws:frames*1000.0,drops,refusals:0};
+        assert!(t.advance(sample(299.0,2990.0,100.0)).is_none());
+        assert!(t.advance(sample(1.0,10.0,0.0)).is_some());
+        assert_eq!(t.mode,Strategy::BestExact);
+        t.advance(sample(300.0,3000.0,0.0));assert_eq!(t.mode,Strategy::NextExact);
+        t.advance(sample(300.0,12000.0,1200.0));assert_eq!(t.mode,Strategy::FirstExact);
+        t.advance(sample(300.0,2400.0,0.0));assert_eq!(t.mode,Strategy::BestExact);
+        t.advance(sample(300.0,3000.0,0.0));assert_ne!(t.mode,Strategy::BestExact);
+    }
 }
