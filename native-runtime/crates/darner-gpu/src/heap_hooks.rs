@@ -81,6 +81,9 @@ const SLOT: usize = 32;
 /// line around.
 const LINE: usize = 64;
 const SLOTS_A_BLOCK: usize = BLOCK / SLOT;
+#[path = "stirling_heap_groups.rs"]
+mod groups;
+const _:()=assert!(LINE==groups::LINE && SLOTS_A_BLOCK==groups::SLOTS_PER_BLOCK);
 
 /// The cells the stubs read (`darner_loader::heap_sites`, `CELLS_LEN`
 /// bytes): the heap's first byte, its length (0: nothing is hooked), what to
@@ -254,7 +257,7 @@ fn adopt_now(start: usize, count: usize) -> bool {
     );
     // Everything written before: the first round reads the heap whole.
     slots[..count].iter().for_each(|s| s.store(RECORD, Relaxed));
-    (0..blocks).for_each(|block| marks[block * LINE].store(1, Relaxed));
+    groups::mark_range(marks,0,count);
     CELLS.deltas.store(deltas.as_ptr().cast_mut(), Release);
     CELLS.slots.store(slots.as_ptr().cast_mut(), Release);
     CELLS.blocks.store(marks.as_ptr().cast_mut(), Release);
@@ -406,8 +409,10 @@ fn note(at: usize, n: usize, note: u8) {
         for slot in (from - base) / SLOT..=(to - 1 - base) / SLOT {
             (*slots.add(slot)).store(note, Release);
         }
+        // SAFETY: the leaked mark array has one extra cache line.
+        let marks=std::slice::from_raw_parts(marks,(len.div_ceil(BLOCK)+1)*LINE);
+        groups::mark_range(marks,(from-base)/SLOT,(to-1-base)/SLOT+1);
         for block in (from - base) / BLOCK..=(to - 1 - base) / BLOCK {
-            (*marks.add(block * LINE)).store(1, Release);
             if (*told.add(block * LINE)).swap(1, AcqRel) == 0 {
                 CELLS.any.store(1, Release);
             }
@@ -428,9 +433,8 @@ pub(crate) fn retry_records(at:usize,n:usize){
         for slot in (from-base)/SLOT..=(to-1-base)/SLOT{
             let _=(*slots.add(slot)).compare_exchange(0,RECORD,AcqRel,Acquire);
         }
-        for block in (from-base)/BLOCK..=(to-1-base)/BLOCK{
-            (*marks.add(block*LINE)).store(1,Release);
-        }
+        let marks=std::slice::from_raw_parts(marks,(len.div_ceil(BLOCK)+1)*LINE);
+        groups::mark_range(marks,(from-base)/SLOT,(to-1-base)/SLOT+1);
     }
 }
 
@@ -677,38 +681,18 @@ pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
     let t = adopted.as_ref().filter(|t| t.start == start as usize)?;
     let mut runs: Vec<(u32, u32)> = Vec::new();
     let mut seen = [0u64; 4];
-    let mut blocks = 0;
-    for block in 0..t.blocks {
-        let mark = &t.marks[block * LINE];
-        // Cleared before its slots are read: a note made meanwhile marks it again.
-        if mark.load(Relaxed) == 0 || mark.swap(0, AcqRel) == 0 {
-            continue;
+    let scan=groups::drain(t.marks,&t.slots[..t.count],|index,state|{
+        seen[usize::from(state.min(3))]+=1;
+        if state!=RECORD{return;}
+        let index=index as u32;
+        match runs.last_mut(){
+            Some((at,n)) if *at+*n==index && !(index as usize).is_multiple_of(SLOTS_A_BLOCK)=>*n+=1,
+            _=>runs.push((index,1)),
         }
-        blocks += 1;
-        let first = block * SLOTS_A_BLOCK;
-        for (i, slot) in t.slots[first..(first + SLOTS_A_BLOCK).min(t.count)]
-            .iter()
-            .enumerate()
-        {
-            if slot.load(Relaxed) == 0 {
-                continue;
-            }
-            let state = slot.swap(0, AcqRel);
-            seen[usize::from(state.min(3))] += 1;
-            if state != RECORD {
-                continue;
-            }
-            let index = (first + i) as u32;
-            match runs.last_mut() {
-                Some((at, n))
-                    if *at + *n == index && !(index as usize).is_multiple_of(SLOTS_A_BLOCK) =>
-                {
-                    *n += 1
-                }
-                _ => runs.push((index, 1)),
-            }
-        }
-    }
+    });
+    GROUP_SCANS.fetch_add(scan.groups,Relaxed);
+    SLOT_SCANS.fetch_add(scan.examined,Relaxed);
+    let blocks=scan.blocks;
     for (count, n) in [
         (RECORDS, seen[1]),
         (OTHERS, seen[2]),
@@ -1107,6 +1091,8 @@ const WAYS: usize = 10;
 const NO_WAY: usize = 11;
 const TOLD: usize = 12;
 const DYNAMIC: usize = 13;
+static GROUP_SCANS:AtomicU64=AtomicU64::new(0);
+static SLOT_SCANS:AtomicU64=AtomicU64::new(0);
 
 /// With the frame line: what the hooks did per frame over `frames`.
 pub(crate) fn line(frames: f64) {
@@ -1136,6 +1122,11 @@ pub(crate) fn line(frames: f64) {
         c[NO_WAY],
         c[TOLD]
     );
+    let groups=GROUP_SCANS.swap(0,Relaxed)as f64/frames;
+    let slots=SLOT_SCANS.swap(0,Relaxed)as f64/frames;
+    tracing::info!(target:"stirling::heap_groups",groups_per_frame=groups,
+        inspected_slots_per_frame=slots,old_full_block_upper_bound=c[BLOCKS]*SLOTS_A_BLOCK as f64,
+        "dirty descriptor group consumption");
     // The writes no hook took, by writer: once a line, and their trace every
     // ten lines.
     let writers = writers_line(HEAP_WRITER);

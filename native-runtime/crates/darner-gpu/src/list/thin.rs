@@ -218,6 +218,11 @@ impl Front {
                 }
             };
             if repeated{REPEATS.fetch_add(1,Relaxed);return;}
+            // Keep the old independent raster-repeat optimization as well.
+            // It is deliberately bounded by observable operations.
+            if op==Plain::TOPOLOGY as u64||op==Plain::STENCIL_REF as u64||op==Plain::DEPTH_BOUNDS as u64{
+                if self.changes.repeated(op,0,0,args){REPEATS.fetch_add(1,Relaxed);return;}
+            }else if !root_binding(op){self.changes.clear();}
         } else {
         let pure=match op {
             n if n==Plain::TOPOLOGY as u64 || n==Plain::STENCIL_REF as u64 || n==Plain::DEPTH_BOUNDS as u64=>Some((0,0)),

@@ -881,6 +881,7 @@ struct Asm {
     fixups: Vec<(usize, usize)>,
 }
 
+const JB: u8 = 2;
 const JAE: u8 = 3;
 const JNE: u8 = 5;
 
@@ -1069,27 +1070,49 @@ fn hooked(
         asm.put(&shift(SHR, d, 5));
         asm.put(&rm(ADD_LOAD, d, c, SLOTS));
         asm.put(&[0xc6, d, note as u8]); // mov byte [d], note
+        // Odd bytes of the existing block-mark cache line identify groups
+        // of 64 records. Publish after the slot, before the block summary.
+        asm.put(&rr(MOV,a,d));
+        if last!=0{asm.put(&[0x48,0x83,0xc0|d,last as u8]);}
+        asm.put(&shift(SHR,d,11)); // byte offset / (64 records * 32 bytes)
+        asm.put(&shift(SHL,d,1));
+        asm.put(&rm(ADD_LOAD,d,c,BLOCKS));
+        asm.put(&[0xc6,0x40|d,1,1]); // mov byte [d+1], 1
     }
-    // The block's marks: for the sync; for the watch by an exchange (a full
-    // barrier: the bytes are seen before the mark is), and if that was not
-    // set, the flag that some is.
-    let told = asm.label();
-    for table in [BLOCKS, TOLD] {
-        asm.put(&rr(MOV, a, d));
-        asm.put(&shift(SHR, d, 16));
-        asm.put(&shift(SHL, d, LINE.trailing_zeros() as u8));
-        asm.put(&rm(ADD_LOAD, d, c, table));
-        if table == BLOCKS {
-            asm.put(&[0xc6, d, 1]);
+    // Publish the block summary and the watch mark (full barrier). The
+    // helper clobbers a only after the block's offsets have been calculated.
+    let publish=|asm:&mut Asm|{
+        let told=asm.label();
+        for table in [BLOCKS,TOLD]{
+            asm.put(&rr(MOV,a,d));
+            asm.put(&shift(SHR,d,16));
+            asm.put(&shift(SHL,d,LINE.trailing_zeros() as u8));
+            asm.put(&rm(ADD_LOAD,d,c,table));
+            if table==BLOCKS{asm.put(&[0xc6,d,1]);}
         }
+        asm.put(&[0xb8|a,1,0,0,0]);
+        asm.put(&[0x86,a<<3|d]);
+        asm.put(&[0x84,0xc0|a<<3|a]);
+        asm.jcc(JNE,told);
+        asm.put(&[0xc6,0x40|c,ANY,1]);
+        asm.here(told);
+    };
+    if store.size>1{
+        // A store straddling a 64 KiB boundary publishes both blocks.
+        // The usual aligned store only takes the first path.
+        let same=asm.label();
+        asm.put(&rr(MOV,a,d));
+        asm.put(&[0x81,0xe0|d,0xff,0xff,0,0]); // and d32, 0xffff
+        asm.put(&[0x81,0xf8|d]); // cmp d32, 65536-(size-1)
+        asm.put(&(65536u32-(store.size as u32-1)).to_le_bytes());
+        asm.jcc(JB,same);
+        asm.put(&[0x50|a]);
+        asm.put(&[0x48,0x83,0xc0|a,(store.size-1)as u8]);
+        publish(asm);
+        asm.put(&[0x58|a]);
+        asm.here(same);
     }
-    // (`a` is rax or rcx, whose low byte needs no prefix.)
-    asm.put(&[0xb8 | a, 1, 0, 0, 0]); // mov a32, 1
-    asm.put(&[0x86, a << 3 | d]); // xchg [d], a8
-    asm.put(&[0x84, 0xc0 | a << 3 | a]); // test a8, a8
-    asm.jcc(JNE, told);
-    asm.put(&[0xc6, 0x40 | c, ANY, 1]);
-    asm.here(told);
+    publish(asm);
     pop(asm);
     pop_a(asm);
     asm.jmp(end);
@@ -2730,6 +2753,41 @@ mod stub_tests {
         })
     }
 
+    #[test]
+    fn synthetic_group_publication_executes_real_stub(){
+        // No title windows or game assets needed. Exercise the very same
+        // emitted instructions with an ordinary Windows-callable store.
+        let mut heap=Heap::new(LEN as u64,false);
+        heap.deltas.fill(heap.ours.wrapping_sub(heap.title)as u64);
+        let place=alloc(0x10000,true);
+        let mirror=place+0x8000;
+        unsafe{
+            (mirror as *mut u64).write(heap.title as u64);
+            ((mirror+8)as *mut u64).write(LEN as u64);
+        }
+        let mut asm=Asm::new(place);
+        let store=decode(&[0x48,0x89,0x11]).unwrap(); // mov [rcx], rdx
+        hooked(&mut asm,&store,Note::Record,true,&raw const *heap.cells as usize,
+            place+0x4000,mirror,0).unwrap();
+        asm.put(&[0xc3]);
+        let code=asm.done().unwrap();
+        unsafe{std::ptr::copy_nonoverlapping(code.as_ptr(),place as *mut u8,code.len());}
+        let run:unsafe extern "system" fn(usize,u64)=unsafe{std::mem::transmute(place)};
+        for offset in [32usize,2044,65532,70000]{
+            heap.slots.fill(0);heap.blocks.fill(0);heap.told.fill(0);heap.cells.any=0;
+            let value=0x8877665544332211u64;
+            unsafe{run(heap.title+offset,value);}
+            assert_eq!(unsafe{((heap.ours+offset)as *const u64).read_unaligned()},value);
+            for slot in [offset/32,(offset+7)/32]{
+                assert_eq!(heap.slots[slot],Note::Record as u8);
+                assert_eq!(heap.blocks[(slot/64)*2+1],1);
+                assert_eq!(heap.blocks[(slot/2048)*LINE],1);
+                assert_eq!(heap.told[(slot/2048)*LINE],1);
+            }
+            assert_eq!(heap.cells.any,1);
+        }
+    }
+
     pub(super) fn run() {
         let code = alloc(0x40000, true);
         let slow_at = code + 0x20000;
@@ -2837,6 +2895,7 @@ mod stub_tests {
                 .map(|k| k / 32)
             {
                 assert_ne!(heap.slots[slot], 0, "{name}: slot {slot} noted");
+                assert_eq!(heap.blocks[(slot/64)*2+1],1,"{name}: slot group");
                 assert_eq!(
                     (
                         heap.blocks[((slot * 32) >> 16) * LINE],
