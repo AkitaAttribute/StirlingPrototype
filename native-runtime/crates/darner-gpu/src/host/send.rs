@@ -1204,7 +1204,7 @@ fn take_compact(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::Di
         let mut cursor=compact_upload::Cursor::default();
         // Compute disjoint header/payload intervals in the existing plan
         // walk. A hot copy with many ranges is spread across worker lanes.
-        for (block,part) in ranges.chunks(compact_upload::CHUNK_RANGES).enumerate(){
+        for (block,part) in ranges.as_slice().chunks(compact_upload::CHUNK_RANGES).enumerate(){
             let before=cursor;
             for &(a,b) in part{
                 let n=b.checked_sub(a)?;
@@ -1259,7 +1259,7 @@ fn take_compact(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::Di
         let mut packet=u64::from(job.begin.packets);
         let mut payload=header+u64::from(count)*compact_upload::HEADER+job.begin.bytes;
         let mut title_bytes=0u64;
-        for &(a,b) in &ranges[job.start..job.end]{
+        for &(a,b) in &ranges.as_slice()[job.start..job.end]{
             let n=b-a;
             if n==0||!short(a,n){continue;}
             let dst=(into+payload as usize) as *mut u8;
@@ -1389,7 +1389,7 @@ unsafe fn fill<'r>(
     into: usize,
     beside: bool,
 ) -> Option<crate::shadow::Beside> {
-    let TakeScratch { chunk_plans, moves, copy_pieces, copy_tasks } = scratch;
+    let TakeScratch { chunk_plans, moves, copy_pieces, copy_tasks, .. } = scratch;
     // (Empty from `take_two`'s guard; not after a piece, `Own::in_pieces`.)
     moves.clear();
     moves.reserve(plan.runs.len());
