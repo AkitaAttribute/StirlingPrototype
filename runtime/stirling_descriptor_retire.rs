@@ -66,9 +66,15 @@ fn worker(){
 /// Allocation pressure waits only for an already-published native lease.
 /// No pending lease means waiting for a GPU fence cannot recover slots.
 pub(super) fn relieve(){
-    if !enabled(){settle_for_fence();return;}
+    let _=wait_pending();
+}
+/// True when there was an already submitted lease (possibly being released).
+/// No queue work means another retry cannot help, so do not spin.
+pub(super) fn wait_pending()->bool{
+    if !enabled(){settle_for_fence();return false;}
     let s=STATE.lock().unwrap_or_else(|e|e.into_inner());
-    if s.queue.first().is_none()&&!s.releasing{return;}
+    if s.queue.first().is_none()&&!s.releasing{return false;}
     let generation=s.generation;
     let _guard=MOVED.wait_timeout_while(s,std::time::Duration::from_millis(8),|s|s.generation==generation&&(s.queue.first().is_some()||s.releasing)).unwrap_or_else(|e|e.into_inner());
+    true
 }
