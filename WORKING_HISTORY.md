@@ -26,3 +26,7 @@ Deliver a playable Xbox Series X title runtime on Windows with substantially red
 ## Source and test locations
 
 `native-runtime/crates/darner-gpu/src/{resource.rs,descriptor/host.rs,draw.rs,shadow.rs,host/send.rs,stirling_lifecycle.rs}`. The active build is `.github/workflows/direct-runtime.yml`; Windows artifact is StirlingPrototype.exe. `independent/` is a separate research/validation target. Old `runtime/overlay.py` and historical branches are reference material only; do not patch the overlay for current changes. See `docs/compact-upload-v2.md`, `docs/cpu-acceptance.md`, `docs/direct-runtime-validation.md` and `native-runtime/AGENTS.md` for local source conventions. Current full title performance remains unverified after each new build.
+
+### Resource lifetime revision
+
+[27d08c9](https://github.com/AkitaAttribute/StirlingPrototype/commit/27d08c9939d7365db3ba4a79c14544c2c916cf6d) implements the bounded pressure path and handoff. Follow-up keeps age removal serialized with host recreation and adds an index fairness test using 240,481 idle entries. The first revision's [Windows workflow](https://github.com/AkitaAttribute/StirlingPrototype/actions/runs/48116302365) was started; it may be superseded by follow-up CI. No new gameplay capture yet. Unknown bindless uses remain protected, and actual VRAM reclamation is not established.

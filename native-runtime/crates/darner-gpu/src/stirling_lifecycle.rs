@@ -72,6 +72,14 @@ impl TextureIndex {
         self.ages.remove(id);
         if let Some((at,_))=self.spans.remove(&id){self.by_start.remove(&(at,id));}
     }
+    fn slot_due(&mut self,now:u64,ms:u64,limit:usize)->Vec<usize>{
+        let ordinary=self.ages.cursor.take();
+        self.ages.cursor=self.slot_cursor.take();
+        let result=self.ages.due(now,ms,limit);
+        self.slot_cursor=self.ages.cursor.take();
+        self.ages.cursor=ordinary;
+        result
+    }
     fn overlaps(&self,at:usize,end:usize,out:&mut BTreeSet<usize>){
         if at>=end{return;}
         for &(start,id) in self.by_start.range((at.saturating_sub(self.max_len),0)..(end,0)){
@@ -98,13 +106,7 @@ pub(crate) fn texture_due(now:u64,ms:u64,limit:usize)->Vec<usize>{
 /// Slot pressure work owns a separate cursor; it cannot consume the normal
 /// idle sweep's traversal position. Recheck every candidate at use.
 pub(crate) fn texture_slot_due(now:u64,ms:u64,limit:usize)->Vec<usize>{
-    let mut index=textures().lock().unwrap_or_else(|e|e.into_inner());
-    let ordinary=index.ages.cursor.take();
-    index.ages.cursor=index.slot_cursor.take();
-    let result=index.ages.due(now,ms,limit);
-    index.slot_cursor=index.ages.cursor.take();
-    index.ages.cursor=ordinary;
-    result
+    textures().lock().unwrap_or_else(|e|e.into_inner()).slot_due(now,ms,limit)
 }
 pub(crate) fn staging_use(id:usize,stamp:u64){staging().lock().unwrap_or_else(|e|e.into_inner()).touch(id,stamp);}
 pub(crate) fn staging_remove(id:usize){staging().lock().unwrap_or_else(|e|e.into_inner()).remove(id);}
@@ -274,6 +276,26 @@ mod tests{
         for _ in 0..10{seen.extend(a.due(100,100,10));}
         assert_eq!(seen.len(),100);
         a.touch(0,100);assert!(!a.due(100,100,100).contains(&0));
+    }
+    #[test]fn slot_pressure_cursor_is_bounded_independent_and_fair(){
+        let mut index=TextureIndex::default();
+        for id in 0..240_481usize {index.touch(id,1,||None);}
+        let ordinary=index.ages.due(200,100,4);
+        assert_eq!(ordinary,vec![0,1,2,3]);
+        let mut seen=BTreeSet::new();
+        for _ in 0..30{
+            let part=index.slot_due(200,100,8192);
+            assert!(part.len()<=8192);
+            seen.extend(part);
+        }
+        assert_eq!(seen.len(),240_481);
+        assert_eq!(index.ages.due(200,100,4),vec![4,5,6,7]);
+        index.touch(0,200,||None);
+        index.remove(1);
+        let mut seen=BTreeSet::new();
+        for _ in 0..30{seen.extend(index.slot_due(200,100,8192));}
+        assert!(!seen.contains(&0));assert!(!seen.contains(&1));
+        assert_eq!(seen.len(),240_479);
     }
     #[test]fn pressure_gate_reserves_before_async_dispatch_and_backs_off(){
         let gate=PressureGate::new();

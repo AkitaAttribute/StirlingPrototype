@@ -4721,6 +4721,10 @@ pub(crate) fn let_go_idle() {
                     {
                         crate::texture::unstage(at as This);
                         r.host.wanted.store(u32::MAX, Relaxed);
+                        // Remove age ownership under the same lock that
+                        // serializes host recreation; a new use can reinsert.
+                        r.host.used.store(0, Relaxed);
+                        crate::stirling_lifecycle::texture_remove(at);
                         (made.take(), false)
                     }
                     Some(_) => (None, true),
@@ -4731,8 +4735,6 @@ pub(crate) fn let_go_idle() {
                 crate::stream_retire::STATS[2].fetch_add(1, Relaxed);
                 crate::stream_retire::requeue_deferred(addr, span);
             } else if let Some((host, _)) = gone {
-                r.host.used.store(0, Relaxed);
-                crate::stirling_lifecycle::texture_remove(at);
                 r.host.gone.store(true, Relaxed);
                 KINDS[2].fetch_add(1, Relaxed);
                 KINDS[3].fetch_add(host.bytes, Relaxed);
