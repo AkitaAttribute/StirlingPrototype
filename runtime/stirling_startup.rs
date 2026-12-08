@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 pub(crate) fn mark(cache: &Path) -> PathBuf {
-    cache.join("warmed").join("stirling-startup")
+    cache.join("warmed").join("stirling-startup-virtual-table-v1")
 }
 
 // This is a startup scheduling policy, not a claim of shader compatibility.
@@ -31,9 +31,17 @@ fn has_shader_data(dir: &Path) -> bool {
     })
 }
 
+/// The ABI epoch is intentionally independent of the executable's hash.
+/// Rebuilding host-only code must not prompt for another preload.
 pub(crate) fn automatic_needed(cache: &Path) -> bool {
-    if native_exists(&cache.join("pipelines")) { return false; }
-    !(mark(cache).is_file() && has_shader_data(&cache.join("shaders")))
+    !(mark(cache).is_file() &&
+        (native_exists(&cache.join("pipelines")) || has_shader_data(&cache.join("shaders"))))
+}
+
+pub(crate) fn recorded_inventory(cache: &Path) -> bool {
+    let dir = cache.join("pipelines");
+    ["known-pipelines.bin", "known-shaders.bin", "early-pipelines.txt"].iter()
+        .all(|name| dir.join(name).metadata().is_ok_and(|m| m.is_file() && m.len() > 0))
 }
 
 pub(crate) fn scope(explicit: bool) -> &'static str {
@@ -44,7 +52,7 @@ pub(crate) fn scope(explicit: bool) -> &'static str {
 mod tests {
     use super::*;
     #[test]
-    fn persisted_cache_survives_updates_and_only_cold_cache_prompts() {
+    fn previous_abi_cache_does_not_suppress_migration_and_current_cache_survives_updates() {
         let cache = std::env::temp_dir().join(format!("stirling-startup-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&cache);
         std::fs::create_dir_all(cache.join("pipelines/adapter/driver/aa")).unwrap();
@@ -55,18 +63,36 @@ mod tests {
         let mut blob = b"STIRPS01".to_vec();
         blob.extend([0; 33]);
         std::fs::write(&pso, blob).unwrap();
-        assert!(!automatic_needed(&cache)); // existing V2 cache, no new marker
-        assert!(!automatic_needed(&cache)); // second launch, same persistent data
+        // Legacy native files and an old startup mark are not proof of
+        // preparation for the virtual-table ABI.
+        std::fs::create_dir_all(mark(&cache).parent().unwrap()).unwrap();
+        std::fs::write(cache.join("warmed/stirling-startup"), []).unwrap();
+        assert!(automatic_needed(&cache));
+        std::fs::write(mark(&cache), []).unwrap();
+        assert!(!automatic_needed(&cache)); // current ABI pass completed
+        assert!(!automatic_needed(&cache)); // ordinary host-only update
         std::fs::remove_file(pso).unwrap();
         assert!(automatic_needed(&cache));
-        std::fs::create_dir_all(mark(&cache).parent().unwrap()).unwrap();
-        std::fs::write(mark(&cache), []).unwrap();
         assert!(automatic_needed(&cache)); // marker alone is not enough
         std::fs::create_dir_all(cache.join("shaders/aa")).unwrap();
         std::fs::write(cache.join("shaders/aa/translation"), b"cached").unwrap();
         assert!(!automatic_needed(&cache)); // completed cold pass without recipes
         std::fs::remove_dir_all(cache.join("shaders")).unwrap();
         assert!(automatic_needed(&cache)); // cleared cache
+        std::fs::remove_dir_all(cache).unwrap();
+    }
+    #[test]
+    fn recorded_only_requires_all_three_recipe_inputs() {
+        let cache = std::env::temp_dir().join(format!("stirling-startup-inventory-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        let dir = cache.join("pipelines");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!recorded_inventory(&cache));
+        std::fs::write(dir.join("known-pipelines.bin"), b"recipe").unwrap();
+        std::fs::write(dir.join("known-shaders.bin"), b"shader").unwrap();
+        assert!(!recorded_inventory(&cache));
+        std::fs::write(dir.join("early-pipelines.txt"), b"used").unwrap();
+        assert!(recorded_inventory(&cache));
         std::fs::remove_dir_all(cache).unwrap();
     }
     #[test]
