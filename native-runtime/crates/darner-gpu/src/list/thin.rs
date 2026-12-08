@@ -32,6 +32,9 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
+#[path = "../stirling_bindings.rs"]
+mod bindings;
+
 use crate::descriptor::RtvRecord;
 use crate::draw::{IndexView, VertexView};
 use windows::Win32::Foundation::RECT;
@@ -110,6 +113,7 @@ pub(super) struct Front {
     last: Option<usize>,
     packet: crate::stirling_arch::RasterPacket,
     changes: crate::stirling_changes::StateChanges,
+    bindings: bindings::Journal,
 }
 
 impl Drop for Front {
@@ -130,6 +134,7 @@ impl Front {
         self.words.clear();
         self.last = None;
         self.changes.clear();
+        self.bindings.invalidate();
         self.packet.clear();
     }
 
@@ -196,6 +201,24 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        if binding_journal() {
+            let repeated=match op{
+                n if n==Plain::COMPUTE_TABLE as u64 => self.bindings.address(0,args[0] as u32,1,args[1]),
+                n if n==Plain::GRAPHICS_TABLE as u64 => self.bindings.address(1,args[0] as u32,1,args[1]),
+                n if n==Plain::COMPUTE_VIEW as u64 => self.bindings.address(0,args[0] as u32,2,args[1]),
+                n if n==Plain::GRAPHICS_VIEW as u64 => self.bindings.address(1,args[0] as u32,2,args[1]),
+                n if n==Plain::COMPUTE_CONSTANT as u64 => self.bindings.constants(0,args[0] as u32,args[2] as u32,std::iter::once(args[1] as u32)),
+                n if n==Plain::GRAPHICS_CONSTANT as u64 => self.bindings.constants(1,args[0] as u32,args[2] as u32,std::iter::once(args[1] as u32)),
+                _=>{
+                    // Ordinary draws read the guest root state, not change
+                    // it. Unknown work, reset, indirect signatures and
+                    // external work are deliberately invalidation boundaries.
+                    if !preserves_root_arguments(op){self.bindings.invalidate();}
+                    false
+                }
+            };
+            if repeated{REPEATS.fetch_add(1,Relaxed);return;}
+        } else {
         let pure=match op {
             n if n==Plain::TOPOLOGY as u64 || n==Plain::STENCIL_REF as u64 || n==Plain::DEPTH_BOUNDS as u64=>Some((0,0)),
             n if n==Plain::COMPUTE_TABLE as u64 || n==Plain::GRAPHICS_TABLE as u64 || n==Plain::COMPUTE_VIEW as u64 || n==Plain::GRAPHICS_VIEW as u64=>Some((args.first().copied().unwrap_or(0),0)),
@@ -215,6 +238,7 @@ impl Front {
         if let Some((slot,offset))=pure{
             if self.changes.repeated(op,slot,offset,args){REPEATS.fetch_add(1,Relaxed);return;}
         }else{self.changes.clear();}
+        }
         // Fold only independent raster setters before any observable operation.
         let slot = match op {
             n if n == Plain::TOPOLOGY as u64 => Some(0),
@@ -244,6 +268,16 @@ impl Front {
     fn put_with(&mut self, op: u64, args: &[u64], blobs: &[&[u8]]) {
         if self.closed || self.recording.is_none() {
             return;
+        }
+        if binding_journal(){
+            if op==COMPUTE_CONSTANTS||op==GRAPHICS_CONSTANTS{
+                let stage=usize::from(op==GRAPHICS_CONSTANTS);
+                let bytes=blobs.first().copied().unwrap_or(&[]);
+                if self.bindings.constants(stage,args[0] as u32,(args[0]>>32) as u32,
+                    bytes.chunks_exact(4).map(|b|u32::from_ne_bytes(b.try_into().unwrap()))){
+                    REPEATS.fetch_add(1,Relaxed);return;
+                }
+            }else if !preserves_root_arguments(op){self.bindings.invalidate();}
         }
         let at = self.words.len();
         self.last = None;
@@ -630,6 +664,13 @@ pub(crate) fn line(frames: f64) {
         in_order(),
         REPEATS.swap(0, Relaxed) as f64 / frames
     );
+    let groups=ROOT_GROUPS.swap(0,Relaxed);
+    let calls=ROOT_CALLS.swap(0,Relaxed);
+    tracing::info!(target:"stirling::command_stream",journal=binding_journal(),
+        root_setters_per_frame=calls as f64/frames,
+        binding_groups_per_frame=groups as f64/frames,
+        state_locks_avoided_per_frame=calls.saturating_sub(groups) as f64/frames,
+        "recording-lifetime bindings");
     #[cfg(feature = "diagnostics")]
     if repeat::on() {
         repeat::line(frames);
@@ -674,6 +715,46 @@ fn coalesce() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_THIN_COALESCE").is_some_and(|v| v == "1"))
 }
+
+/// Diagnostic comparison on the same executable. No shader ABI changes.
+fn binding_journal()->bool{
+    static ON:OnceLock<bool>=OnceLock::new();
+    *ON.get_or_init(||std::env::var_os("STIRLING_COMMAND_MODE").is_none_or(|v|v!="legacy"))
+}
+
+fn preserves_root_arguments(op:u64)->bool{
+    matches!(op,VIEWPORTS|SCISSORS|BLEND_FACTOR|HEAPS|INDEX_BUFFER|VERTEX_BUFFERS)
+    || [
+        Plain::TOPOLOGY,Plain::STENCIL_REF,Plain::DEPTH_BOUNDS,
+        Plain::SET_PIPELINE,Plain::DRAW,Plain::DRAW_INDEXED,Plain::DISPATCH,
+        Plain::DISPATCH_X,Plain::DISPATCH_MESH,Plain::DISPATCH_MESH_X,
+        Plain::SAMPLE_MASK,
+    ].into_iter().any(|p|op==p as u64)
+}
+fn root_binding(op:u64)->bool{
+    (Plain::COMPUTE_TABLE as u64..=Plain::GRAPHICS_VIEW as u64).contains(&op)
+        || op==COMPUTE_CONSTANTS||op==GRAPHICS_CONSTANTS
+}
+fn apply_root(s:&mut crate::draw::State,op:u64,w:&[u64]){
+    let slot=w[0] as u32;
+    match op{
+        n if n==Plain::COMPUTE_TABLE as u64=>s.set_table(true,slot,w[1]),
+        n if n==Plain::GRAPHICS_TABLE as u64=>s.set_table(false,slot,w[1]),
+        n if n==Plain::COMPUTE_VIEW as u64=>s.set_view(true,slot,w[1]),
+        n if n==Plain::GRAPHICS_VIEW as u64=>s.set_view(false,slot,w[1]),
+        n if n==Plain::COMPUTE_CONSTANT as u64=>s.set_constants(true,slot,&[w[1] as u32],w[2] as u32),
+        n if n==Plain::GRAPHICS_CONSTANT as u64=>s.set_constants(false,slot,&[w[1] as u32],w[2] as u32),
+        COMPUTE_CONSTANTS|GRAPHICS_CONSTANTS=>{
+            let count=w[1] as usize;
+            // SAFETY: the recording copied count u32 values into its words.
+            let values=if count==0{&[]}else{unsafe{std::slice::from_raw_parts(w[2..].as_ptr().cast::<u32>(),count)}};
+            s.set_constants(op==COMPUTE_CONSTANTS,slot,values,(w[0]>>32) as u32);
+        }
+        _=>unreachable!(),
+    }
+}
+static ROOT_GROUPS:AtomicU64=AtomicU64::new(0);
+static ROOT_CALLS:AtomicU64=AtomicU64::new(0);
 
 /// Calls left out as repeats since the last line of the log.
 static REPEATS: AtomicU64 = AtomicU64::new(0);
@@ -1106,6 +1187,8 @@ impl Drop for Quiet {
 /// closed it. Once `left` says so only what must not be lost is done.
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
+    let(mut root_groups,mut root_calls)=(0u64,0u64);
+    let journal=binding_journal();
     let mut skip = left();
     let share = super::wait_share();
     let _quiet = share.then(|| {
@@ -1113,6 +1196,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         Quiet
     });
     while i < stream.len() {
+        let first=i;
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
         i += 1 + len;
@@ -1145,6 +1229,24 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         }
         if share && !binds_only(op) && !waits(op) {
             super::QUIET.set(Some(0));
+        }
+        if journal && root_binding(op){
+            // Do not cross a worker cancellation checkpoint or observable
+            // command. Root setters use with_binding individually in the
+            // old stream, so the same operations may share its state lock.
+            let mut count=1u64;
+            while i<stream.len() && (calls+count-1)%64!=63 && root_binding(stream[i]&0xffff){
+                i+=1+(stream[i]>>16) as usize;count+=1;
+            }
+            super::with_binding(list,|state|{
+                let mut p=first;
+                while p<i{
+                    let head=stream[p];let end=p+1+(head>>16)as usize;
+                    apply_root(state,head&0xffff,&stream[p+1..end]);p=end;
+                }
+            });
+            calls+=count-1;root_groups+=1;root_calls+=count;
+            continue;
         }
         if run_plain(op, list, w) {
             continue;
@@ -1232,6 +1334,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             _ => {}
         }
     }
+    if root_groups!=0{ROOT_GROUPS.fetch_add(root_groups,Relaxed);ROOT_CALLS.fetch_add(root_calls,Relaxed);}
     (calls, closed)
 }
 
