@@ -16120,6 +16120,10 @@ fn submit_split_line(frames: f64) {
              {again:.1} begun again after a wait for flights"
         );
     }
+    let filter:[f64;4]=std::array::from_fn(|i|REFRESH_FILTER[i].swap(0,Ordering::Relaxed)as f64/frames);
+    tracing::info!(target:"stirling::refresh_filter",classified_per_frame=filter[0],
+        skipped_per_frame=filter[1],invalidated_batches_per_frame=filter[2],
+        filter_ms_per_frame=filter[3]/1e6,"in-place epoch-validated refresh classifier");
     scoped_line(frames);
     watch_pipe::log_line(frames);
 }
@@ -16394,73 +16398,42 @@ fn sift_indexed(
     dirty: &mut Vec<(usize, usize, usize)>,
     spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)],
     ahead: &[(usize, usize)],
+    journal_generation:u64,
+    parallel:bool,
 ) {
-    use std::sync::atomic::AtomicBool;
-    const SIFT_CHUNK: usize = 64;
-    let keep: Vec<AtomicBool> = (0..dirty.len()).map(|_| AtomicBool::new(false)).collect();
-    crate::shadow::wide_each_scoped(dirty.len(), SIFT_CHUNK, &|lo, hi| {
-        for i in lo..hi {
-            let (idx, from, to) = dirty[i];
-            if !spans[idx].0.nothing_new_with(ahead, from, to - from) {
-                keep[i].store(true, Ordering::Relaxed);
-            }
-        }
-    });
-    let all = dirty.len();
-    let mut idx = 0usize;
-    dirty.retain(|_| {
-        let keep_one = keep[idx].load(Ordering::Relaxed);
-        idx += 1;
-        keep_one
-    });
-    let skipped = (all - dirty.len()) as u64;
-    if skipped != 0 {
-        FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
-    }
+    sift_refreshes(dirty,journal_generation,parallel,|(idx,from,to)|
+        !spans[*idx].0.nothing_new_with(ahead,*from,*to-*from));
 }
 
-/// [`flush_sift`]: filters out unchanged spans in parallel
-/// using 64-item scoped chunks and a pre-snapshotted `ahead` list (zero
-/// journal locks per span), preserving order and reusing `spans`'s capacity.
-fn sift_spans(
-    mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
-    ahead: &[(usize, usize)],
-    journal_generation: u64,
-) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
-    use std::sync::atomic::AtomicBool;
-    const SIFT_CHUNK: usize = 64;
-    let _ = SIFT_CHUNK;
-    let _ = std::mem::size_of::<AtomicBool>();
+static REFRESH_FILTER:[std::sync::atomic::AtomicU64;4]=[const{std::sync::atomic::AtomicU64::new(0)};4];
+fn sift_refreshes<T:Sync>(items:&mut Vec<T>,journal_generation:u64,parallel:bool,dirty:impl Fn(&T)->bool+Sync){
     use std::sync::atomic::AtomicU64;
     thread_local! { static MASKS: std::cell::RefCell<Vec<AtomicU64>> = const { std::cell::RefCell::new(Vec::new()) }; }
-    let initial = crate::stirling_coherence::Epoch { writes: crate::watch::current_write_epoch(), mapping: crate::watch::changes(), journal: journal_generation };
-    let mut masks = MASKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
-    let all = spans.len();
-    masks.resize_with(all.div_ceil(64), || AtomicU64::new(0));
-    crate::shadow::wide_each_scoped(masks.len(), 1, &|lo, hi| {
-        for word in lo..hi {
-            let bits = crate::stirling_arch::classify_word(all, word, |i| {
-                let (shadow, from, to) = &spans[i];
-                !shadow.nothing_new_with(ahead, *from, *to - *from)
-            });
-            masks[word].store(bits, Ordering::Relaxed);
-        }
+    if items.is_empty(){return;}
+    let started=std::time::Instant::now();
+    let all=items.len();
+    let initial=crate::stirling_coherence::Epoch{writes:crate::watch::current_write_epoch(),mapping:crate::watch::changes(),journal:journal_generation};
+    let mut masks=MASKS.with(|m|std::mem::take(&mut *m.borrow_mut()));
+    let (skipped,stable)=crate::stirling_renderer::retain_dirty(items,&mut masks,||{
+        initial.valid(crate::stirling_coherence::Epoch{writes:crate::watch::current_write_epoch(),mapping:crate::watch::changes(),journal:crate::watch::stirling_journal_generation()})
+    },dirty,|n,work|{
+        if parallel&&n>=4{crate::shadow::wide_each_scoped(n,1,work);}
+        else{work(0,n);}
     });
-    let after = crate::stirling_coherence::Epoch { writes: crate::watch::current_write_epoch(), mapping: crate::watch::changes(), journal: crate::watch::stirling_journal_generation() };
-    if initial.valid(after) {
-        crate::stirling_arch::compact(&mut spans, &masks);
-    } else {
-        // A remap or write during classification means all requests survive.
-        // The authoritative per-copy update still checks their contents.
-        static RETRIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = RETRIES.fetch_add(1, Ordering::Relaxed) + 1;
-        if n.is_power_of_two() { tracing::info!(target: "stirling::coherence", retries=n, "dirty classification invalidated; retaining all refreshes"); }
-    }
-    MASKS.with(|m| *m.borrow_mut() = masks);
-    let skipped = (all - spans.len()) as u64;
-    if skipped != 0 {
-        FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
-    }
+    MASKS.with(|m|*m.borrow_mut()=masks);
+    if skipped!=0{FLUSHES[2].fetch_add(skipped as u64,Ordering::Relaxed);}
+    REFRESH_FILTER[0].fetch_add(all as u64,Ordering::Relaxed);
+    REFRESH_FILTER[1].fetch_add(skipped as u64,Ordering::Relaxed);
+    REFRESH_FILTER[2].fetch_add(u64::from(!stable),Ordering::Relaxed);
+    REFRESH_FILTER[3].fetch_add(started.elapsed().as_nanos()as u64,Ordering::Relaxed);
+}
+
+fn sift_spans(
+    mut spans:Vec<(std::sync::Arc<crate::shadow::Shadow>,usize,usize)>,
+    ahead:&[(usize,usize)],journal_generation:u64,
+)->Vec<(std::sync::Arc<crate::shadow::Shadow>,usize,usize)>{
+    sift_refreshes(&mut spans,journal_generation,true,|(shadow,from,to)|
+        !shadow.nothing_new_with(ahead,*from,*to-*from));
     spans
 }
 
@@ -17014,58 +16987,19 @@ impl Batch {
         // Very many are sifted on all threads with `DARNER_FRONT_SIFT`.
         const FEW: usize = 256;
         let parallel_sift = front_sift() && !batch && self.front_spans.len() > FEW;
-        if !batch && !self.front_spans.is_empty() {
-            self.ensure_ahead_snap();
+        // Resolve once, preserve visibility records, then compact the
+        // indexed requests in place. Even the serial path rejects a stale
+        // journal rather than dropping a clean-looking range.
+        self.ensure_ahead_snap();
+        let mut all=0usize;
+        for (key,from,to) in self.front_spans.drain(..){
+            let Some(&span_idx)=self.spans_at.get(&key)else{continue;};
+            if span_idx>=self.spans.len(){continue;}
+            all+=1;
+            self.ahead.insert(key,(from,to));
+            self.front_dirty.push((span_idx,from,to));
         }
-        let mut all = 0usize;
-        if !batch && !parallel_sift {
-            // Fast path: resolve `(key, from, to)` -> `(span_idx, from, to)`,
-            // record `self.ahead`, and filter lock-free in a single pass with
-            // zero `Arc<Shadow>` clones and zero scratch `Vec` allocations.
-            let ahead_snap = &self.ahead_snap;
-            for (key, from, to) in self.front_spans.drain(..) {
-                let Some(&span_idx) = self.spans_at.get(&key) else {
-                    continue;
-                };
-                let Some((shadow, _, _)) = self.spans.get(span_idx) else {
-                    continue;
-                };
-                all += 1;
-                self.ahead.insert(key, (from, to));
-                if !shadow.nothing_new_with(ahead_snap, from, to - from) {
-                    self.front_dirty.push((span_idx, from, to));
-                }
-            }
-            let skipped = (all - self.front_dirty.len()) as u64;
-            if skipped != 0 {
-                FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
-            }
-        } else {
-            for (key, from, to) in self.front_spans.drain(..) {
-                let Some(&span_idx) = self.spans_at.get(&key) else {
-                    continue;
-                };
-                if span_idx >= self.spans.len() {
-                    continue;
-                }
-                all += 1;
-                self.ahead.insert(key, (from, to));
-                self.front_dirty.push((span_idx, from, to));
-            }
-            if parallel_sift {
-                sift_indexed(&mut self.front_dirty, &self.spans, &self.ahead_snap);
-            } else {
-                let mut same = crate::shadow::nothing_new_all(
-                    self.front_dirty.iter().map(|&(idx, from, to)| (&*self.spans[idx].0, from, to)),
-                )
-                .into_iter();
-                self.front_dirty.retain(|_| !same.next().unwrap_or(false));
-                let skipped = (all - self.front_dirty.len()) as u64;
-                if skipped != 0 {
-                    FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
-                }
-            }
-        }
+        sift_indexed(&mut self.front_dirty,&self.spans,&self.ahead_snap,self.ahead_gen,parallel_sift||batch);
         FLUSHES[0].fetch_add(1, Ordering::Relaxed);
         FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
         if self.front_dirty.is_empty() && due.is_empty() {
@@ -17371,24 +17305,12 @@ impl Batch {
         let kept = crate::watch::is_kept();
         if light && (self.refreshes.len() <= FEW || batch) {
             let started = std::time::Instant::now();
-            let all = self.refreshes.len();
-            if batch {
-                let mut same = crate::shadow::nothing_new_all(self.refreshes.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
-                self.refreshes.retain(|_| !same.next().unwrap_or(false));
-            } else {
-                self.ensure_ahead_snap();
-                let ahead_snap = &self.ahead_snap;
-                let initial = crate::stirling_coherence::Epoch { writes: crate::watch::current_write_epoch(), mapping: crate::watch::changes(), journal: self.ahead_gen };
-                let mut clean = self.refreshes.iter().map(|(shadow, from, to)| shadow.nothing_new_with(ahead_snap, *from, *to - *from)).collect::<Vec<_>>().into_iter();
-                let after = crate::stirling_coherence::Epoch { writes: crate::watch::current_write_epoch(), mapping: crate::watch::changes(), journal: crate::watch::stirling_journal_generation() };
-                if initial.valid(after) { self.refreshes.retain(|_| !clean.next().unwrap_or(false)); }
-            }
+            self.ensure_ahead_snap();
+            let ahead=&self.ahead_snap;
+            sift_refreshes(&mut self.refreshes,self.ahead_gen,batch,|(shadow,from,to)|
+                !shadow.nothing_new_with(ahead,*from,*to-*from));
             crate::cores::log::note(crate::cores::log::COPIES, started.elapsed().as_micros() as u64);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-            let skipped = (all - self.refreshes.len()) as u64;
-            if skipped != 0 {
-                FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
-            }
         }
         let many = light && self.refreshes.len() > FEW;
         let mut lap = std::time::Instant::now();
@@ -23722,10 +23644,11 @@ mod refresh_tests {
 
         // Verify `sift_indexed` keeps only the 2 dirty indices.
         let mut ahead_snap = Vec::new();
-        crate::watch::ahead_snapshot_into(&mut ahead_snap);
+        let mut ahead_gen=0;
+        crate::watch::ahead_snapshot_cached(&mut ahead_snap,&mut ahead_gen);
         let mut indexed: Vec<(usize, usize, usize)> =
             copies.iter().enumerate().map(|(i, &(_, from, to, _))| (i, from, to)).collect();
-        super::sift_indexed(&mut indexed, &batch.spans, &ahead_snap);
+        super::sift_indexed(&mut indexed, &batch.spans, &ahead_snap,ahead_gen,true);
         let dirty_indices: Vec<usize> = indexed.iter().map(|&(i, _, _)| i).collect();
         assert_eq!(dirty_indices, [1, 5], "sift_indexed kept wrong dirty subset");
 

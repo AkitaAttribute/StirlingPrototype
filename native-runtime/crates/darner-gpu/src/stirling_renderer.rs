@@ -41,6 +41,7 @@ pub(crate) struct Visibility{
     resources:HashMap<usize,(usize,usize)>,
     buckets:HashMap<usize,HashSet<usize>>,
     wide:HashSet<usize>,hits:HashSet<usize>,
+    indexed:bool,
 }
 impl Visibility{
     pub(crate) fn get(&self,key:&usize)->Option<&(usize,usize)>{self.resources.get(key)}
@@ -48,15 +49,27 @@ impl Visibility{
     pub(crate) fn is_empty(&self)->bool{self.resources.is_empty()}
     #[cfg(test)]
     pub(crate) fn contains_key(&self,key:&usize)->bool{self.resources.contains_key(key)}
-    pub(crate) fn clear(&mut self){self.resources.clear();self.buckets.clear();self.wide.clear();self.hits.clear();}
+    pub(crate) fn clear(&mut self){self.resources.clear();self.buckets.clear();self.wide.clear();self.hits.clear();self.indexed=false;}
     pub(crate) fn insert(&mut self,key:usize,range:(usize,usize))->Option<(usize,usize)>{
         if self.resources.get(&key)==Some(&range){return Some(range);}
         let old=self.remove(&key);self.resources.insert(key,range);
-        if let Some(c)=cells(range.0,range.1){for b in c{self.buckets.entry(b).or_default().insert(key);}}
-        else{self.wide.insert(key);}old
+        if self.indexed{Self::index_range(&mut self.buckets,&mut self.wide,key,range);}
+        old
+    }
+    fn index_range(buckets:&mut HashMap<usize,HashSet<usize>>,wide:&mut HashSet<usize>,key:usize,range:(usize,usize)){
+        if let Some(c)=cells(range.0,range.1){for b in c{buckets.entry(b).or_default().insert(key);}}
+        else{wide.insert(key);}
+    }
+    fn ensure_index(&mut self){
+        if self.indexed{return;}
+        for (&key,&range) in &self.resources{
+            Self::index_range(&mut self.buckets,&mut self.wide,key,range);
+        }
+        self.indexed=true;
     }
     pub(crate) fn remove(&mut self,key:&usize)->Option<(usize,usize)>{
         let old=self.resources.remove(key)?;
+        if !self.indexed{return Some(old);}
         if let Some(c)=cells(old.0,old.1){for b in c{
             if let Some(ids)=self.buckets.get_mut(&b){ids.remove(key);if ids.is_empty(){self.buckets.remove(&b);}}
         }}else{self.wide.remove(key);}Some(old)
@@ -70,6 +83,17 @@ impl Visibility{
         }else{self.hits.extend(resources.iter().filter_map(|(&id,&r)|overlaps(r,span).then_some(id)));}
     }
     pub(crate) fn invalidate(&mut self,at:usize,end:usize,aliases:&[usize],page:usize){
+        // Most short submissions never need reverse invalidation. Keep
+        // their registration path to a single map insertion. Small
+        // directories also avoid allocating nested sets for a write.
+        if !self.indexed && self.resources.len()<=128{
+            self.resources.retain(|_,&mut range|{
+                !(at<end&&overlaps(range,(at,end)))
+                    && !aliases.iter().any(|&a|a<a.saturating_add(page)&&overlaps(range,(a,a.saturating_add(page))))
+            });
+            return;
+        }
+        self.ensure_index();
         self.hits.clear();self.candidates((at,end));
         for &a in aliases{self.candidates((a,a.saturating_add(page)));}
         let mut hits=std::mem::take(&mut self.hits);
@@ -88,6 +112,32 @@ pub(crate) fn classify(n:usize,stable:impl Fn()->bool,clean:impl Fn(usize)->bool
     if masks.len()<4{work(0,masks.len());}else{dispatch(masks.len(),&work);}
     if !stable(){return vec![false;n];}
     (0..n).map(|i|masks[i/64].load(Relaxed)&(1u64<<(i%64))!=0).collect()
+}
+
+/// Keep dirty requests in their original storage and ordering. One mask per
+/// 64 requests, reusable across flushes. An unstable journal retains ALL
+/// requests, including ranges that happened to look clean.
+pub(crate) fn retain_dirty<T:Sync>(
+    items:&mut Vec<T>,masks:&mut Vec<AtomicU64>,stable:impl FnOnce()->bool,
+    dirty:impl Fn(&T)->bool+Sync,dispatch:impl FnOnce(usize,&(dyn Fn(usize,usize)+Sync))
+)->(usize,bool){
+    let n=items.len();if n==0{return (0,true);}
+    masks.resize_with(n.div_ceil(64),||AtomicU64::new(0));
+    {
+        let items=&*items;let masks=&*masks;
+        let work=|lo:usize,hi:usize|{
+            for k in lo..hi{
+                let start=k*64;let mut bits=0u64;
+                for i in start..n.min(start+64){if dirty(&items[i]){bits|=1u64<<(i-start);}}
+                masks[k].store(bits,Relaxed);
+            }
+        };
+        dispatch(masks.len(),&work);
+    }
+    if !stable(){return (0,false);}
+    let mut i=0;
+    items.retain(|_|{let keep=masks[i/64].load(Relaxed)&(1u64<<(i%64))!=0;i+=1;keep});
+    (n-items.len(),true)
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -144,6 +194,32 @@ mod tests{
             let d=|n:usize,f:&(dyn Fn(usize,usize)+Sync)|{for i in 0..n{f(i,i+1);}};
             assert_eq!(classify(n,||true,|i|i%3==0,d),(0..n).map(|i|i%3==0).collect::<Vec<_>>());
             assert_eq!(classify(n,||false,|_|true,d),vec![false;n]);
+        }
+    }
+    #[test]fn lazy_reverse_index_matches_small_and_large_invalidation(){
+        let mut v=Visibility::default();
+        for i in 0..200{v.insert(i,(i*4096,i*4096+4096));}
+        assert!(!v.indexed);assert!(v.buckets.is_empty());
+        v.invalidate(4096,8192,&[100*4096],4096);
+        assert!(v.indexed);assert!(!v.contains_key(&1));assert!(!v.contains_key(&100));
+        assert_eq!(v.len(),198);
+        v.clear();assert!(!v.indexed);
+        for i in 0..64{v.insert(i,(i*4096,i*4096+4096));}
+        v.invalidate(4096,8192,&[3*4096],4096);
+        assert!(!v.indexed);assert!(v.buckets.is_empty());
+        assert!(!v.contains_key(&1));assert!(!v.contains_key(&3));assert_eq!(v.len(),62);
+    }
+    #[test]fn reusable_dirty_masks_preserve_all_requests_on_epoch_change(){
+        let mut masks=Vec::new();
+        for n in [1,63,64,65,1025,10988,32,0,1000]{
+            let original:Vec<usize>=(0..n).collect();let mut items=original.clone();
+            let d=|n:usize,f:&(dyn Fn(usize,usize)+Sync)|{for i in (0..n).rev(){f(i,i+1);}};
+            let (removed,stable)=retain_dirty(&mut items,&mut masks,||true,|i|i%11==0,d);
+            let expected:Vec<_>=original.iter().copied().filter(|i|i%11==0).collect();
+            assert!(stable);assert_eq!(items,expected);assert_eq!(removed,n-items.len());
+            items=original.clone();
+            let (removed,_)=retain_dirty(&mut items,&mut masks,||false,|_|false,d);
+            assert_eq!(removed,0);assert_eq!(items,original);
         }
     }
     #[test]fn transfer_layout_exact(){
