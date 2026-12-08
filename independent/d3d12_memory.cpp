@@ -185,7 +185,7 @@ int main(int argc,char** argv){
         }
         const bool warp=std::string_view(argv[1])=="--warp";
         boundary_tests();
-        {D3DMemory small(64,warp);differential(small);small.report();}
+        {D3DMemory tiny_device(64,warp);differential(tiny_device);tiny_device.report();}
         {D3DMemory large(8192,warp);observed_workload(large);large.report();}
         return 0;
     }catch(const std::exception& e){std::cerr<<"FAIL: "<<e.what()<<'\n';return 1;}

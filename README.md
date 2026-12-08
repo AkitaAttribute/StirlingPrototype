@@ -1,13 +1,7 @@
-# StirlingPrototype — independent renderer development
+# StirlingPrototype — direct-source renderer development
 
-The event-driven-renderer branch no longer builds Darner or applies its source overlay. The previous integrated game executable is retained in Git history, not advertised as the new runtime. The independent target is native C++20 and Direct3D 12.
+The active event-driven-renderer branch targets a playable Windows x64 build while replacing high-CPU rendering mechanisms. A one-time source import preserves the working guest loader, HLE, shader translator and rendering compatibility from the previous runtime; subsequent builds use checked-in source in native-runtime/ rather than an upstream checkout or source overlay. The inherited renderer is **not yet fully replaced**. Its provenance remains documented in native-runtime/STIRLING_SOURCE_ORIGIN.
 
-The first independently executable subsystem is explicit physical page ownership with dirty-event accumulation, native GPU scatter updates, fence-owned persistent staging, and readback only for explicit CPU access to GPU-owned pages. The native executable runs real D3D12 compute and validates output; it is **not a game launcher**. No guest executable loader, Xbox ABI/HLE, guest shader translator, or general title graphics command translation is integrated yet. Consequently no game FPS or CPU-use improvement is claimed.
+The live compact transfer implementation copies exact contiguous changed words as payloads, with GPU-side address expansion rather than CPU per-word address/value assembly. It uses the existing queue and resource transitions, avoids changing guest shader ABI, falls back for incompatible layouts and leaves unaligned bytes exact. Log target: stirling::native_transfer. Actual title CPU savings require gameplay measurements.
 
-Build:
-    cmake -S independent -B build -A x64
-    cmake --build build --config Release
-    ctest --test-dir build -C Release --verbose
-    build/Release/StirlingNative.exe --hardware
-
-The Windows build also supports --warp for the software D3D12 contract. The portable core test builds on Linux. See [independent memory architecture](independent/README.md). Legacy source and test infrastructure are retained for historical comparison; the active branch does not ship their executable as a new independent game runtime.
+The independent C++20 D3D12 event-owned memory subsystem remains a separately tested research component; it is not the title launcher and is not wired into guest address interception. The title build workflow produces StirlingPrototype.exe, while the separate independent workflow produces a clearly marked non-game test executable. Windows compilation does not establish gameplay compatibility.
