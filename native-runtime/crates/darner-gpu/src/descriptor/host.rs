@@ -265,6 +265,7 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    kept_raw: Box<[std::sync::atomic::AtomicUsize]>,
     /// Two-level 64-bit bitmap allocator for dynamic slots (taken by lists
     /// not yet reset), with its next-fit cursor and `too_long` watermark.
     next: Mutex<DynamicSlots>,
@@ -3672,6 +3673,7 @@ impl HostHeap {
             away: Mutex::default(),
             gone_slots: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            kept_raw: (0..count + extra).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
             next: Mutex::new(DynamicSlots::new(extra)),
             virtual_tables: Mutex::new(crate::stirling_descriptors::FreeSlots::new(if sampler { 0 } else { darner_shader::emit::VIRTUAL_TABLE_CAPACITY - 1 })),
             free: std::sync::atomic::AtomicU32::new(extra),
@@ -5197,6 +5199,8 @@ impl HostHeap {
             .enumerate()
             .filter_map(|(i, slot)| {
                 let i = i as u32;
+                let hint=self.kept_raw[i as usize].load(std::sync::atomic::Ordering::Acquire);
+                if hint==0 || !raws.contains(&hint){return None;}
                 let (raw, key) = {
                     let r = slot.lock().unwrap_or_else(|e| e.into_inner());
                     let raw = windows::core::Interface::as_raw(r.as_ref()?) as usize;
@@ -5231,6 +5235,8 @@ impl HostHeap {
             .enumerate()
             .filter_map(|(i, slot)| {
                 let i = i as u32;
+                let hint=self.kept_raw[i as usize].load(std::sync::atomic::Ordering::Acquire);
+                if hint==0 || !raws.contains(&hint){return None;}
                 let raw = {
                     let r = slot.lock().unwrap_or_else(|e| e.into_inner());
                     windows::core::Interface::as_raw(r.as_ref()?) as usize
@@ -6049,10 +6055,13 @@ impl HostHeap {
     /// Takes the resource dynamic slot `slot` (a taken one) keeps into
     /// `retired`.
     fn take_kept_of(&self, slot: u32, retired: &mut Vec<ID3D12Resource>) {
-        if let Some(kept) = self.kept.get((self.count + slot) as usize)
-            && let Some(resource) = kept.lock().unwrap_or_else(|e| e.into_inner()).take()
-        {
-            retired.push(resource);
+        let index=(self.count+slot) as usize;
+        if let Some(kept)=self.kept.get(index) {
+            let mut kept=kept.lock().unwrap_or_else(|e|e.into_inner());
+            if let Some(resource)=kept.take(){
+                self.kept_raw[index].store(0,std::sync::atomic::Ordering::Release);
+                retired.push(resource);
+            }
         }
     }
 
@@ -6552,7 +6561,10 @@ impl HostHeap {
             if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
                 return;
             }
-            std::mem::replace(&mut *slot, resource)
+            let raw=resource.as_ref().map_or(0,|r|r.as_raw() as usize);
+            let old=std::mem::replace(&mut *slot,resource);
+            self.kept_raw[index as usize].store(raw,std::sync::atomic::Ordering::Release);
+            old
         };
         // A running submission may still read the old resource through
         // this slot — EXCEPT dynamic slots (`index >= self.count`), which are
@@ -6579,7 +6591,10 @@ impl HostHeap {
             if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
                 return;
             }
-            std::mem::replace(&mut *slot, resource.cloned())
+            let raw=resource.map_or(0,|r|r.as_raw() as usize);
+            let old=std::mem::replace(&mut *slot,resource.cloned());
+            self.kept_raw[index as usize].store(raw,std::sync::atomic::Ordering::Release);
+            old
         };
         // A running submission may still read the old resource through
         // this slot — EXCEPT dynamic slots (`index >= self.count`), which are

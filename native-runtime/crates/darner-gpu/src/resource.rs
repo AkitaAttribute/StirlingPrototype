@@ -4731,6 +4731,8 @@ pub(crate) fn let_go_idle() {
                 crate::stream_retire::STATS[2].fetch_add(1, Relaxed);
                 crate::stream_retire::requeue_deferred(addr, span);
             } else if let Some((host, _)) = gone {
+                r.host.used.store(0, Relaxed);
+                crate::stirling_lifecycle::texture_remove(at);
                 r.host.gone.store(true, Relaxed);
                 KINDS[2].fetch_add(1, Relaxed);
                 KINDS[3].fetch_add(host.bytes, Relaxed);
@@ -5444,6 +5446,7 @@ fn compact_sparse(all: &std::collections::BTreeSet<usize>, sparse: &std::collect
         crate::texture::unstage(at as This);
         r.host.wanted.store(u32::MAX, Relaxed);
         r.host.used.store(0, Relaxed);
+        crate::stirling_lifecycle::texture_remove(at);
         let gone = made.take();
         drop(made);
         if let Some((host, _)) = gone {
@@ -5708,7 +5711,6 @@ fn reclaim_dead_render_targets_with(
 fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     let forced = flush != 0;
-    static NEXT_SLOT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now_ms = crate::host::now_ms();
     let frame = crate::frame::current();
     let over_budget = video.is_some_and(|[budget, used, ..]| used >= budget);
@@ -5762,7 +5764,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let Some(cutoff) = cutoff else {
         return (0, 0);
     };
-    if !forced && now_ms < NEXT_SLOT_MS.load(Relaxed) {
+    if !forced && (SLOT_LOOKING.load(Relaxed) || SLOT_HAS_READY.load(Relaxed) || !SLOT_GATE.reserve(now_ms)) {
         return (0, 0);
     }
     let protect_ms = if over_budget { 10_000 } else { PROTECT_MS };
@@ -5783,29 +5785,12 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     // What the look finds is looked at again under the lock before it goes
     // (`slot_apply`), so a table that changes between parts changes nothing.
     // Elsewhere the whole table under one hold, as before.
-    let most = if here { SLOT_LOOK_PART } else { usize::MAX };
-    let mut look = SlotLook::default();
-    let mut from = 0usize;
-    loop {
-        let all = textures();
-        let held = std::time::Instant::now();
-        let (part, next) = table_part(&all, from, most);
-        for &at in &part {
-            slot_look(at, &job, &mut look);
-        }
-        drop(all);
-        crate::host::sweeper::held(crate::host::sweeper::Held::SlotLook, held);
-        crate::host::sweeper::slice("the slot eviction's look at the textures");
-        match next {
-            Some(next) => from = next,
-            None => break,
-        }
-    }
+    let look = slot_candidates(&job, here);
     let victims = slot_choose(look, &job);
     let (n, bytes) = slot_apply(victims, &job, false);
     // (#2549: a pass that let nothing go backs off longer.)
     if !forced {
-        NEXT_SLOT_MS.store(now_ms.saturating_add(slot_evict_backoff_ms(n, over_budget)), Relaxed);
+        SLOT_GATE.completed(crate::host::now_ms(), slot_evict_backoff_ms(n, over_budget));
     }
     (n, bytes)
 }
@@ -5935,6 +5920,48 @@ const SLOT_LOOK_PART: usize = 4096;
 #[cfg(windows)]
 static SLOT_LOOKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(windows)]
+static SLOT_GATE: crate::stirling_lifecycle::PressureGate = crate::stirling_lifecycle::PressureGate::new();
+
+/// Pressure scans use actual creation/use events rather than walking every
+/// title texture. Manual flush retains its exhaustive behavior. A separate
+/// rotating cursor ensures blocked old entries do not starve other candidates.
+#[cfg(windows)]
+fn slot_candidates(job: &SlotJob, sliced: bool) -> SlotLook {
+    const CANDIDATES:usize=8192;
+    let mut look=SlotLook::default();
+    if job.flush==0 {
+        let ids=crate::stirling_lifecycle::texture_slot_due(crate::host::moment(),job.evict_idle_ms,CANDIDATES);
+        let count=ids.len();
+        for part in ids.chunks(SLOT_LOOK_PART.min(512)) {
+            let all=textures();
+            let held=std::time::Instant::now();
+            for &at in part {
+                if all.contains(&at) {slot_look(at,job,&mut look);}
+                else {crate::stirling_lifecycle::texture_remove(at);}
+            }
+            drop(all);
+            crate::host::sweeper::held(crate::host::sweeper::Held::SlotLook,held);
+            if sliced {crate::host::sweeper::slice("indexed texture eviction candidates");}
+        }
+        tracing::info!(target:"stirling::resource_lifetime",candidates=count,eligible=look.copies.len(),
+            "bounded texture pressure candidates");
+        return look;
+    }
+    let mut from=0usize;
+    loop {
+        let all=textures();
+        let held=std::time::Instant::now();
+        let (part,next)=table_part(&all,from,SLOT_LOOK_PART);
+        for at in part {slot_look(at,job,&mut look);}
+        drop(all);
+        crate::host::sweeper::held(crate::host::sweeper::Held::SlotLook,held);
+        if sliced {crate::host::sweeper::slice("manual texture flush");}
+        match next {Some(next)=>from=next,None=>break}
+    }
+    look
+}
+
 /// The choice of the last look aside, waiting for the next sweep.
 #[cfg(windows)]
 static SLOT_READY: std::sync::Mutex<Option<(SlotJob, Vec<SlotVictim>)>> = std::sync::Mutex::new(None);
@@ -5972,20 +5999,7 @@ fn slot_look_aside(job: SlotJob) {
         }
         let _done = Done;
         let began = std::time::Instant::now();
-        let mut look = SlotLook::default();
-        let mut from = 0usize;
-        loop {
-            let all = textures();
-            let (part, next) = table_part(&all, from, SLOT_LOOK_PART);
-            for &at in &part {
-                slot_look(at, &job, &mut look);
-            }
-            drop(all);
-            match next {
-                Some(next) => from = next,
-                None => break,
-            }
-        }
+        let look = slot_candidates(&job, false);
         // (The slots after the table: a thread making a slot takes the
         // table under the slot's lock.)
         let victims = slot_choose(look, &job);
@@ -5996,6 +6010,8 @@ fn slot_look_aside(job: SlotJob) {
         if !victims.is_empty() {
             *SLOT_READY.lock().unwrap_or_else(|e| e.into_inner()) = Some((job, victims));
             SLOT_HAS_READY.store(true, Release);
+        } else {
+            SLOT_GATE.completed(crate::host::now_ms(),slot_evict_backoff_ms(0,false));
         }
         let n = SLOT_ASIDE[0].load(Relaxed);
         if n.is_power_of_two() || n.is_multiple_of(64) {
@@ -6029,7 +6045,9 @@ pub(crate) fn slot_evict_ready() {
         return;
     };
     let began = std::time::Instant::now();
-    slot_apply(victims, &job, true);
+    let (retired,_) = slot_apply(victims, &job, true);
+    let over=crate::host::host().and_then(|h|h.video_memory()).is_some_and(|[budget,used,..]|used>=budget);
+    SLOT_GATE.completed(crate::host::now_ms(),slot_evict_backoff_ms(retired,over));
     SLOT_ASIDE[5].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
 }
 
@@ -6049,6 +6067,7 @@ fn slot_still_victim(victim: &SlotVictim, job: &SlotJob) -> bool {
             let r = unsafe { &*(victim.at as *const Resource) };
             let stamp = r.host.used.load(Relaxed);
             stamp != 0
+                && !crate::texture::host_wrote(victim.at)
                 && crate::host::long_ago(stamp, job.evict_idle_ms, job.frames)
                 && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(host, _)| {
                     std::sync::Arc::strong_count(host) == 1
@@ -6070,7 +6089,7 @@ fn slot_apply(victims: Vec<SlotVictim>, job: &SlotJob, again: bool) -> (u64, u64
     let &SlotJob { evict_idle_ms, frames, .. } = job;
     let (mut n, mut bytes) = (0u64, 0u64);
     for victim in victims {
-        if again && !slot_still_victim(&victim, job) {
+        if !slot_still_victim(&victim, job) {
             SLOT_ASIDE[4].fetch_add(1, Relaxed);
             continue;
         }
@@ -6092,7 +6111,7 @@ fn slot_apply(victims: Vec<SlotVictim>, job: &SlotJob, again: bool) -> (u64, u64
                 let r = unsafe { &*(at as *const Resource) };
                 let gone = {
                     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-                    let idle = !changed && made.as_ref().is_some_and(|(host, _)| {
+                    let idle = !changed && !crate::texture::host_wrote(at) && made.as_ref().is_some_and(|(host, _)| {
                         crate::host::long_ago(r.host.used.load(Relaxed), evict_idle_ms, frames)
                             && std::sync::Arc::strong_count(host) == 1
                             && windows::core::Interface::as_raw(&host.texture) as usize == raw
@@ -6102,6 +6121,7 @@ fn slot_apply(victims: Vec<SlotVictim>, job: &SlotJob, again: bool) -> (u64, u64
                         crate::texture::unstage(at as This);
                         r.host.wanted.store(u32::MAX, Relaxed);
                         r.host.used.store(0, Relaxed);
+                        crate::stirling_lifecycle::texture_remove(at);
                         r.host.slot_evicted.store(crate::host::moment().max(1), Relaxed);
                         made.take()
                     } else {
@@ -6344,6 +6364,7 @@ fn let_go_superseded(all: &std::collections::BTreeSet<usize>) -> (u64, u64) {
                 crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
                 r.host.used.store(0, Relaxed);
+                crate::stirling_lifecycle::texture_remove(at);
                 made.take()
             } else {
                 None

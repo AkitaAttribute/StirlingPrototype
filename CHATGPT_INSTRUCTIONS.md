@@ -1,0 +1,7 @@
+# ChatGPT / coding-agent instructions
+
+Before beginning work, read [WORKING_HISTORY.md](WORKING_HISTORY.md) in full, check the current HEAD of `event-driven-renderer`, and check the latest CI results. Read applicable `native-runtime/AGENTS.md` instructions when modifying runtime source. The working history is a handoff, not proof of current state; verify important assertions against source, CI and logs.
+
+Work directly in `native-runtime/`, not the retired upstream overlay. Prioritize meaningful CPU elimination and actual playable integration. Make changes in the active branch using reviewable commits, preserve unrelated work, and validate correctness in automated tests. Never present an isolated benchmark, successful build, or unverified result as a completed gameplay performance improvement. Separate cumulative CPU thread time, wall-clock frame time, GPU wait time, GPU list execution time, and memory occupancy. Preserve GPU resource lifetime guarantees, unknown bindless accesses and guest coherence. State remaining blockers and any unverified assumptions.
+
+After substantive work, append dated entries to WORKING_HISTORY.md with commit/build references, exact changes, verification, regressions, measured results, remaining limitations and next work. If CI is still running, record that status rather than inventing a pass. User preference: professional, concise, no emoji, no tracking suffix on links. Do not ask the user to repeat details already recorded. 

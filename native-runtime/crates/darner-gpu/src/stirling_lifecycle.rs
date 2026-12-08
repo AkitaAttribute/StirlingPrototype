@@ -53,6 +53,7 @@ struct TextureIndex {
     spans: HashMap<usize,(usize,usize)>,
     by_start: BTreeSet<(usize,usize)>,
     max_len: usize,
+    slot_cursor: Option<(u64,usize)>,
 }
 impl TextureIndex {
     fn touch(&mut self,id:usize,stamp:u64,range:impl FnOnce()->Option<(usize,usize)>){
@@ -94,6 +95,17 @@ pub(crate) fn texture_remove(id:usize){textures().lock().unwrap_or_else(|e|e.int
 pub(crate) fn texture_due(now:u64,ms:u64,limit:usize)->Vec<usize>{
     textures().lock().unwrap_or_else(|e|e.into_inner()).ages.due(now,ms,limit)
 }
+/// Slot pressure work owns a separate cursor; it cannot consume the normal
+/// idle sweep's traversal position. Recheck every candidate at use.
+pub(crate) fn texture_slot_due(now:u64,ms:u64,limit:usize)->Vec<usize>{
+    let mut index=textures().lock().unwrap_or_else(|e|e.into_inner());
+    let ordinary=index.ages.cursor.take();
+    index.ages.cursor=index.slot_cursor.take();
+    let result=index.ages.due(now,ms,limit);
+    index.slot_cursor=index.ages.cursor.take();
+    index.ages.cursor=ordinary;
+    result
+}
 pub(crate) fn staging_use(id:usize,stamp:u64){staging().lock().unwrap_or_else(|e|e.into_inner()).touch(id,stamp);}
 pub(crate) fn staging_remove(id:usize){staging().lock().unwrap_or_else(|e|e.into_inner()).remove(id);}
 pub(crate) fn staging_due(now:u64,ms:u64,limit:usize)->Vec<usize>{
@@ -103,6 +115,24 @@ pub(crate) fn window_use(id:Window,stamp:u64){windows().lock().unwrap_or_else(|e
 pub(crate) fn window_remove(id:Window){windows().lock().unwrap_or_else(|e|e.into_inner()).remove(id);}
 pub(crate) fn window_due(now:u64,ms:u64,limit:usize)->Vec<Window>{
     windows().lock().unwrap_or_else(|e|e.into_inner()).due(now,ms,limit)
+}
+
+// A background look reserves its deadline *before* dispatching. Completion
+// replaces the reservation with a cooldown based on actual retired resources.
+// No asynchronous path can bypass the empty-pass backoff.
+pub(crate) struct PressureGate {
+    next: std::sync::atomic::AtomicU64,
+}
+impl PressureGate {
+    pub(crate) const fn new()->Self{Self{next:std::sync::atomic::AtomicU64::new(0)}}
+    pub(crate) fn reserve(&self,now:u64)->bool {
+        use std::sync::atomic::Ordering::{Acquire,AcqRel};
+        self.next.fetch_update(AcqRel,Acquire,|next|
+            (now>=next).then(||now.saturating_add(15_000))).is_ok()
+    }
+    pub(crate) fn completed(&self,now:u64,delay:u64){
+        self.next.store(now.saturating_add(delay),std::sync::atomic::Ordering::Release);
+    }
 }
 
 // Unmaps are coalesced by address. A bounded overflow is explicit and requests
@@ -244,6 +274,24 @@ mod tests{
         for _ in 0..10{seen.extend(a.due(100,100,10));}
         assert_eq!(seen.len(),100);
         a.touch(0,100);assert!(!a.due(100,100,100).contains(&0));
+    }
+    #[test]fn pressure_gate_reserves_before_async_dispatch_and_backs_off(){
+        let gate=PressureGate::new();
+        assert!(gate.reserve(1000));
+        for t in 1001..16000 { assert!(!gate.reserve(t)); }
+        gate.completed(1200,15000);
+        assert!(!gate.reserve(16199));assert!(gate.reserve(16200));
+        gate.completed(16300,2000);
+        assert!(!gate.reserve(18299));assert!(gate.reserve(18300));
+    }
+    #[test]fn pressure_gate_allows_only_one_concurrent_reservation(){
+        let gate=PressureGate::new();
+        let won=std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope|{for _ in 0..16 {
+            let gate=&gate;let won=&won;
+            scope.spawn(move||{if gate.reserve(1000){won.fetch_add(1,std::sync::atomic::Ordering::Relaxed);}});
+        }});
+        assert_eq!(won.load(std::sync::atomic::Ordering::Relaxed),1);
     }
     #[test]fn physical_range_queries_include_partial_overlaps_and_drop_reused_ids(){
         let mut i=TextureIndex::default();
