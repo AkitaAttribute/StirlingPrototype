@@ -74,3 +74,9 @@ Event-driven gameplay run (8,836 frames / 547 s) had 5,811 dropped descriptor bi
 - Independent physical descriptor allocation for shader-virtualized tables, native shader-visible heap rotation/rebinding and lossless replay of allocation-failed draws. Those require a larger shader/runtime migration, not an allocator policy switch. Do not switch shader ABIs or heap capacity during a running session.
 - If the driver reports a one-million-entry limit, intermediate probes cannot help; virtualization is still required. No assumption that the RTX 3090 accepts a larger heap.
 - Next test: compare identical route/settings and record the F3 mode and log transitions over at least 20 active scene minutes; check visual errors and drops separately from FPS. CPU utilization requires DARNER_CPU_LOG=1. Main and predictive branches unchanged.
+
+## Adaptive descriptor CI correction — 2026-12-07
+
+- CI run [47959840510](https://github.com/AkitaAttribute/StirlingPrototype/actions/runs/47959840510) at 28bdc46: Windows runtime build succeeded; compatibility failed in the descriptor evaluator test at line 273. Five of six descriptor tests passed, including the 16,000-operation mixed-mode lease regression. Later compatibility steps did not run.
+- Root cause: quantizing dropped-draw and refusal rates hid small but nonzero failure rates, allowing a clean strategy to tie with a failing strategy. Commit c0e7844 removes rate quantization and compares normalized drop rate, then refusal rate, then FPS (2% improvement threshold only for equal correctness proxies). Added explicit rare-drop, rare-refusal, FPS tie and workload-normalization regression assertions.
+- Previous quantization description is superseded. No changes to the allocator, fence ownership, shader ABI, HUD, or main branch. Local Rust toolchain unavailable; corrected test suite and full CI require confirmation in the new run.
