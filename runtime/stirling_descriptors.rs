@@ -193,3 +193,52 @@ mod strategy_tests{
         for _ in 0..10000 { assert_eq!(strategy(),Strategy::BestExact); }
     }
 }
+
+ 
+/// A shader-selected table descriptor must belong to the guest partition,
+/// not the dynamic allocations or null slot at the end of the host heap.
+/// The caller provides the guest heap's own address-to-index validation.
+pub(crate) fn selected_table_needs_snapshot(
+    table: u64,
+    host_count: u32,
+    selected: u32,
+    index: impl FnOnce(u64) -> Option<u32>,
+) -> bool {
+    table.checked_add(u64::from(selected) * 32)
+        .and_then(index)
+        .is_none_or(|slot| slot >= host_count)
+}
+
+#[cfg(test)]
+mod indexed_table_tests {
+    use super::selected_table_needs_snapshot;
+    #[test]
+    fn selected_index_must_not_enter_transient_or_null_slots() {
+        let base = 0x10000u64;
+        let guest_count = 1_245_184u32;
+        let host_count = 999_999 - 262_144;
+        let index = |at: u64| {
+            let slot = u32::try_from(at.checked_sub(base)? / 32).ok()?;
+            (slot < guest_count).then_some(slot)
+        };
+        let table = base + u64::from(host_count - 8) * 32;
+        assert!(!selected_table_needs_snapshot(table, host_count, 0, index));
+        assert!(!selected_table_needs_snapshot(table, host_count, 7, index));
+        assert!(selected_table_needs_snapshot(table, host_count, 8, index));
+        assert!(selected_table_needs_snapshot(table, host_count, 262_151, index));
+        assert!(selected_table_needs_snapshot(table, host_count, guest_count, index));
+        assert!(selected_table_needs_snapshot(u64::MAX - 15, host_count, 1, index));
+    }
+    #[test]
+    fn uncapped_heap_keeps_valid_indexed_tables_direct() {
+        let base = 0x10000u64;
+        let count = 1_245_184u32;
+        let index = |at: u64| {
+            let slot = u32::try_from(at.checked_sub(base)? / 32).ok()?;
+            (slot < count).then_some(slot)
+        };
+        assert!(!selected_table_needs_snapshot(base, count, count - 1, index));
+        assert!(selected_table_needs_snapshot(base, count, count, index));
+        assert!(selected_table_needs_snapshot(base, 0, 0, index));
+    }
+}
