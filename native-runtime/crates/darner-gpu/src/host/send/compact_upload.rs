@@ -51,6 +51,66 @@ mod tests {
         assert!(header(u32::MAX as usize-3,4,0,0).is_none());
     }
     #[test]
+    fn exact_run_packing_benchmark() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        // Mean length approximately 32 bytes; count and volume approximate
+        // the reported gameplay window, but address distribution is synthetic.
+        let mut ranges=Vec::with_capacity(262117);
+        let mut at=0usize;
+        for i in 0..262117usize {
+            let n=4*(1+i%15);
+            ranges.push((at,n));at+=n+4;
+        }
+        let src:Vec<u8>=(0..at).map(|i|(i*71) as u8).collect();
+        let old_size=ranges.iter().map(|&(_,n)|n*2).sum::<usize>();
+        let new_size=ranges.len()*8+ranges.iter().map(|&(_,n)|payload(n) as usize).sum::<usize>();
+        let mut old=vec![0u8;old_size];
+        let mut new=vec![0u8;new_size];
+        let mut old_times=Vec::new();
+        let mut new_times=Vec::new();
+        let legacy=|out:&mut[u8]|{
+            let mut pos=0;
+            for &(a,n) in &ranges {
+                for i in (a..a+n).step_by(4) {
+                    out[pos..pos+4].copy_from_slice(&(i as u32).to_le_bytes());
+                    out[pos+4..pos+8].copy_from_slice(&src[i..i+4]);pos+=8;
+                }
+            }
+            assert_eq!(pos,out.len());
+        };
+        let pack=|out:&mut[u8]|{
+            let mut pos=ranges.len()*8;
+            for (i,&(a,n)) in ranges.iter().enumerate() {
+                let word=if n==4 {load(&src,a)}else{0};
+                let h=header(a,n,pos as u64,word).unwrap();
+                out[i*8..i*8+4].copy_from_slice(&h[0].to_le_bytes());
+                out[i*8+4..i*8+8].copy_from_slice(&h[1].to_le_bytes());
+                if n!=4 {out[pos..pos+n].copy_from_slice(&src[a..a+n]);pos+=n;}
+            }
+            assert_eq!(pos,out.len());
+        };
+        // Alternate order; keep each output observable. The test prints
+        // timing rather than making flaky shared-runner wall-clock assertions.
+        for i in 0..9 {
+            let mut a=||{let t=Instant::now();legacy(black_box(&mut old));black_box(&old);old_times.push(t.elapsed());};
+            let mut b=||{let t=Instant::now();pack(black_box(&mut new));black_box(&new);new_times.push(t.elapsed());};
+            if i%2==0 {a();b();}else{b();a();}
+        }
+        let mut reference=vec![0xA5;at];
+        let mut actual=reference.clone();
+        for p in old.chunks_exact(8) {
+            let a=load(p,0) as usize;
+            reference[a..a+4].copy_from_slice(&p[4..8]);
+        }
+        for i in 0..ranges.len(){emulate([load(&new,i*8),load(&new,i*8+4)],&new,&mut actual);}
+        assert_eq!(reference,actual);
+        old_times.sort_unstable();new_times.sort_unstable();
+        println!("packing: legacy {} bytes, compact {} bytes; median legacy {:.3} ms, compact {:.3} ms",
+            old_size,new_size,old_times[4].as_secs_f64()*1000.0,new_times[4].as_secs_f64()*1000.0);
+        assert!(new_size<old_size);
+    }
+    #[test]
     fn observed_count_mixed_exact_runs() {
         let mut seed=71u64;
         let mut src=vec![0u8;64<<20];

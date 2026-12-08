@@ -1159,9 +1159,21 @@ pub(super) fn onepass_open(host: &Host) {
 /// memory already: [`onepass::take`]).
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)]) -> Option<Own> {
     match crate::shadow::onepass::mode() {
-        crate::shadow::onepass::Mode::Off => take_compact(host, dirty).or_else(|| take_two(host, dirty)),
+        crate::shadow::onepass::Mode::Off => {
+            if compact_enabled() { take_compact(host, dirty).or_else(|| take_two(host, dirty)) }
+            else { take_two(host, dirty) }
+        },
         mode => onepass::take(host, dirty, mode),
     }
+}
+
+pub(super) fn compact_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = std::env::var_os("STIRLING_TRANSFER_MODE").is_none_or(|v| v != "legacy");
+        tracing::info!(target:"stirling::native_transfer", compact=enabled, "transfer comparison mode");
+        enabled
+    })
 }
 
 /// Exact-run transfer path. The GPU reconstructs per-word addresses, while

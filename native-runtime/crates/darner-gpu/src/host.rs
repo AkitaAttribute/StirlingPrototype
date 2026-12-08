@@ -19527,6 +19527,33 @@ impl Meter {
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         METER_FPS_TENTHS.store((fps * 10.0).round() as u32, Ordering::Relaxed);
         let draws = (drawn - self.drawn) as f64 / frames;
+        // Whole-process CPU time, not a sum of overlapping renderer stage clocks.
+        // Take the counter at the same frame-window boundary, and exclude the
+        // first sample (which has no matching CPU counter at its start).
+        {
+            use windows_sys::Win32::Foundation::FILETIME;
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+            let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let (mut created, mut exited, mut kernel, mut user) = (zero,zero,zero,zero);
+            let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) } != 0;
+            let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+            static LAST: std::sync::Mutex<Option<(u64,u64)>> = std::sync::Mutex::new(None);
+            let mut last = LAST.lock().unwrap_or_else(|e|e.into_inner());
+            if ok {
+                let (k,u) = (ticks(kernel),ticks(user));
+                if let Some((old_k,old_u)) = last.replace((k,u)) {
+                    if k>=old_k && u>=old_u {
+                        let kernel_ms = (k-old_k) as f64/10_000.0;
+                        let user_ms = (u-old_u) as f64/10_000.0;
+                        tracing::info!(target:"stirling::cpu_budget", compact=send::compact_enabled(),
+                            frames=self.frames, draws_per_frame=draws,
+                            cpu_ms=kernel_ms+user_ms, cpu_ms_per_frame=(kernel_ms+user_ms)/frames,
+                            kernel_ms_per_frame=kernel_ms/frames, user_ms_per_frame=user_ms/frames,
+                            wall_ms=elapsed.as_secs_f64()*1000.0, "process CPU budget");
+                    }
+                }
+            } else { *last = None; }
+        }
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] = [0, 1].map(|i| {
