@@ -14,8 +14,10 @@ impl<T> DeadlineQueue<T> {
     pub(crate) fn push(&mut self, work: T, urgent: bool) {
         if urgent { self.urgent.push_back(work); } else { self.speculative.push_back(work); }
     }
-    pub(crate) fn pop_front(&mut self) -> Option<T> {
-        self.urgent.pop_front().or_else(|| self.speculative.pop_front())
+    pub(crate) fn pop_front(&mut self) -> Option<T> { self.pop_admitted(true) }
+    /// Submitted work always has access to every worker.
+    pub(crate) fn pop_admitted(&mut self, speculative: bool) -> Option<T> {
+        self.urgent.pop_front().or_else(|| if speculative { self.speculative.pop_front() } else { None })
     }
     pub(crate) fn is_empty(&self) -> bool { self.urgent.is_empty() && self.speculative.is_empty() }
     pub(crate) fn len(&self) -> usize { self.urgent.len() + self.speculative.len() }
@@ -31,6 +33,16 @@ impl<T> DeadlineQueue<T> {
         }
     }
 }
+/// Feedback controller, with hysteresis and at least one speculative lane.
+pub(crate) fn speculative_lanes(current: usize, total: usize, cpu_percent: f64) -> usize {
+    if total == 0 { return 0; }
+    let current = current.clamp(1, total);
+    if !cpu_percent.is_finite() { return current; }
+    if cpu_percent >= 85.0 { current.saturating_sub(1).max(1) }
+    else if cpu_percent <= 70.0 { (current + 1).min(total) }
+    else { current }
+}
+
 /// Only independent raster setters are folded within an uninterrupted packet.
 /// Root addresses, descriptor state, pipeline changes and draws are barriers.
 /// The entries are offsets, not guest pointers; clearing a packet is O(1).
@@ -77,6 +89,23 @@ pub(crate) fn compact<T>(items: &mut Vec<T>, masks: &[AtomicU64]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cpu_feedback_preserves_urgent_progress_and_hysteresis() {
+        let mut q = DeadlineQueue::new();
+        q.push(1, false);
+        q.push(2, true);
+        assert_eq!(q.pop_admitted(false), Some(2));
+        assert_eq!(q.pop_admitted(false), None);
+        q.promote(|x| *x == 1);
+        assert_eq!(q.pop_admitted(false), Some(1));
+        let mut n = 8;
+        for _ in 0..20 { n = speculative_lanes(n, 8, 90.0); }
+        assert_eq!(n, 1);
+        assert_eq!(speculative_lanes(n, 8, 77.0), 1);
+        assert_eq!(speculative_lanes(n, 8, 60.0), 2);
+        assert_eq!(speculative_lanes(8, 8, 60.0), 8);
+        assert_eq!(speculative_lanes(3, 8, f64::NAN), 3);
+    }
     #[test]
     fn deadline_queue_promotes_once_and_preserves_both_orders() {
         let mut q=DeadlineQueue::new();

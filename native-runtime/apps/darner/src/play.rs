@@ -2747,7 +2747,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         ("DARNER_DIRECT_DYNAMIC_CBV", "1"),
         ("DARNER_FAST_LIST_VIEWS", "1"),
         ("DARNER_LIST_VIEWS_FRAME", "1"),
-        ("DARNER_SUBMIT_SPLIT", "1"),
+        ("DARNER_SUBMIT_SPLIT", "2"),
         ("DARNER_PRESENT_QUEUE", "0"),
         ("DARNER_GPU_DETILE", "1"),
         ("DARNER_FILL_AHEAD", "1"),
@@ -2773,7 +2773,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         ("DARNER_COMMIT_FLOOR_MB", "12288"),
         ("DARNER_ASK_CPU", "0"),
         ("DARNER_ASK_FAST", "0"),
-        ("DARNER_SUBMIT_PIPE", "0"),
+        ("DARNER_SUBMIT_PIPE", "1"),
         ("DARNER_REFRESH_WITHIN", "1"),
         ("DARNER_REFRESH_FRONT", "0"),
         ("DARNER_SYNC_IN_PLACE", "0"),
@@ -2829,6 +2829,10 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         ("DARNER_LEAVE_OUT", "731a39171b568298"),
     ] {
         s.insert(key.to_owned(), value.to_owned());
+    }
+    // Matched-route A/B control of the write-watch collector.
+    if std::env::var_os("STIRLING_LEGACY_WATCH").is_some_and(|v| v == "1") {
+        s.insert("DARNER_SUBMIT_PIPE".to_owned(), "0".to_owned());
     }
     // Shader feedback changes the shader compatibility key. Keep it off by default;
     // existing advanced environment overrides opt in without changing cache formats.

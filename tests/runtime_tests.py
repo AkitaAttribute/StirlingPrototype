@@ -1,4 +1,4 @@
-"""Execute named tests against the pinned, patched runtime; fail on missing tests."""
+"""Execute named tests against the checked-in game runtime; fail on missing tests."""
 import argparse
 import json
 import subprocess
@@ -57,6 +57,9 @@ GPU = [
     "refresh_within_skips_covered_subranges_and_merges",
     "the_gate_sends_only_what_clears_it",
     "rounding_keeps_reusable_classes",
+    "critical_path_classification_grain_preserves_exact_ranges",
+    "cpu_feedback_preserves_urgent_progress_and_hysteresis",
+    "reusable_dirty_masks_preserve_all_requests_on_epoch_change",
     "concurrent_submit_asks_coalesce_without_losing_dirty_pages",
     "concurrent_submit_and_heap_tracked_serialize_without_deadlock_or_missed_pages",
     "fifo_epoch_snapshot_and_settle_gen_invalidation",

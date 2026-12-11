@@ -1,9 +1,9 @@
 name: Performance regression suite
 on:
   push:
-    branches: [performance-regression-tests]
+    branches: [performance-regression-tests, critical-path-renderer]
   pull_request:
-    branches: [performance-regression-tests]
+    branches: [performance-regression-tests, critical-path-renderer]
   workflow_dispatch:
 permissions:
   contents: read
@@ -27,6 +27,13 @@ jobs:
           set -o pipefail
           rustc --edition=2024 --test runtime/stirling_perf.rs -o perf-policy-tests
           ./perf-policy-tests --nocapture | tee results/aggressive-policy.txt
+      - name: Direct runtime admission and dirty classification contracts
+        run: |
+          set -o pipefail
+          rustc --edition=2024 -O --test native-runtime/crates/darner-gpu/src/stirling_arch.rs -o admission-tests
+          ./admission-tests --nocapture | tee results/admission.txt
+          rustc --edition=2024 -O --test native-runtime/crates/darner-gpu/src/stirling_renderer.rs -o refresh-tests
+          ./refresh-tests --nocapture | tee results/refresh.txt
       - name: Reference index correctness
         run: g++ -O2 -std=c++20 -I src tests/reference_index.cpp -o reference-index && ./reference-index
       - name: Observed workload correctness
@@ -78,7 +85,6 @@ jobs:
           name: windows-measurements
           path: results/
   runtime-regressions:
-    if: github.ref_name != 'event-driven-renderer'
     strategy:
       fail-fast: false
       matrix:
@@ -93,23 +99,16 @@ jobs:
       CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
-        with:
-          repository: tyr0nsur/Darner
-          ref: 75441c1b5a84ecfe1592ec11eb3f789fc47c50ec
-          path: upstream-runtime
-          persist-credentials: false
       - run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
-      - run: python runtime/overlay.py upstream-runtime
-      - run: python tests/inject_runtime_benchmarks.py upstream-runtime
+      - run: python tests/inject_runtime_benchmarks.py native-runtime
       - name: Live runtime component tests
-        run: python tests/runtime_tests.py upstream-runtime --group ${{ matrix.group }} --output results/runtime
+        run: python tests/runtime_tests.py native-runtime --group ${{ matrix.group }} --output results/runtime
       - name: Runtime capture/replay integration test
         if: always() && matrix.group == 'gpu'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force results | Out-Null
-          Push-Location upstream-runtime
+          Push-Location native-runtime
           try {
             cargo +stable test --release --locked --target x86_64-pc-windows-msvc -p darner-gpu --features diagnostics --test replay -- --nocapture 2>&1 | Tee-Object ../results/replay.txt
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -135,14 +134,7 @@ jobs:
       CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
-        with:
-          repository: tyr0nsur/Darner
-          ref: 75441c1b5a84ecfe1592ec11eb3f789fc47c50ec
-          path: upstream-runtime
-          persist-credentials: false
       - run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
-      - run: python runtime/overlay.py upstream-runtime
       - name: Type-check diagnostic launcher, no game executable
-        working-directory: upstream-runtime
+        working-directory: native-runtime
         run: cargo +stable check --locked --target x86_64-pc-windows-msvc -p darner --features diagnostics

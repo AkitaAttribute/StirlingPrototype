@@ -329,7 +329,7 @@ impl Front {
                 ready.push(recording.clone(), recording.urgent.load(Acquire));
                 crate::timeline::point("recording queued", std::sync::Arc::as_ptr(recording) as u64);
             }
-            WORK.notify_one();
+            wake_recorders(recording.urgent.load(Acquire));
         }
     }
 
@@ -348,6 +348,35 @@ static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
 static READY: Mutex<crate::stirling_arch::DeadlineQueue<Arc<Recording>>> = Mutex::new(crate::stirling_arch::DeadlineQueue::new());
 static WORK: Condvar = Condvar::new();
+static LANE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SPECULATIVE_LANES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// The measured process utilization controls speculative work admission.
+pub(crate) fn cpu_window(cpu_ms: f64, wall_ms: f64) {
+    let total = LANE_COUNT.load(Acquire);
+    if total == 0 || wall_ms <= 0.0 { return; }
+    let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let percent = 100.0 * cpu_ms / (wall_ms * logical as f64);
+    let ready = held(&READY);
+    let previous = SPECULATIVE_LANES.load(Acquire);
+    let next = crate::stirling_arch::speculative_lanes(previous, total, percent);
+    if next != previous {
+        SPECULATIVE_LANES.store(next, Release);
+        tracing::info!(target: "stirling::cpu_admission", cpu_percent=percent,
+            logical_cpus=logical, speculative_lanes=next, total_lanes=total,
+            urgent=ready.urgent_len(), "adaptive speculative recording admission");
+        WORK.notify_all();
+    }
+    drop(ready);
+}
+
+fn wake_recorders(urgent: bool) {
+    if urgent || SPECULATIVE_LANES.load(Acquire) < LANE_COUNT.load(Acquire) {
+        WORK.notify_all();
+    } else {
+        WORK.notify_one();
+    }
+}
 /// The recordings begun, for [`Front::bound`] (some are gone).
 static LIVE: Mutex<Vec<std::sync::Weak<Recording>>> = Mutex::new(Vec::new());
 /// Lists of ours nobody uses, closed.
@@ -420,11 +449,19 @@ impl Recording {
     /// Waits until it is translated.
     pub(crate) fn wait(&self) {
         let mut inner = held(&self.inner);
+        if !self.done() { self.promote_waiter(); }
         while !self.done() {
             inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
         }
     }
 
+    /// Treat synchronous title dependencies as urgent, even before submission.
+    fn promote_waiter(&self) {
+        if !self.urgent.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            held(&READY).promote(|r| r.urgent.load(Acquire));
+            WORK.notify_all();
+        }
+    }
     /// The list of ours it went to (null: it was never begun).
     pub(crate) fn back(&self) -> This {
         held(&self.inner).back as This
@@ -456,7 +493,7 @@ impl Recording {
                 let mut ready = held(&READY);
                 ready.push(self.clone(), self.urgent.load(Acquire));
                 drop(ready);
-                WORK.notify_one();
+                wake_recorders(self.urgent.load(Acquire));
                 return;
             }
         }
@@ -466,6 +503,7 @@ impl Recording {
     fn caught_up(&self) {
         let mut inner = held(&self.inner);
         let target = inner.handed;
+        if inner.translated < target { self.promote_waiter(); }
         inner.waiters += 1;
         while inner.translated < target {
             inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
@@ -595,6 +633,8 @@ fn start() {
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(default_threads)
         .clamp(1, 32);
+    LANE_COUNT.store(threads, Release);
+    SPECULATIVE_LANES.store(threads, Release);
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_list_worker("darner-list");
@@ -603,7 +643,7 @@ fn start() {
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
-                        match ready.pop_front() {
+                        match ready.pop_admitted(i < SPECULATIVE_LANES.load(Acquire)) {
                             Some(r) => break r,
                             None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
                         }
@@ -645,7 +685,7 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
         })
         .collect();
     held(&READY).promote(|r| r.urgent.load(Acquire));
-    WORK.notify_one();
+    WORK.notify_all();
     recordings
 }
 
