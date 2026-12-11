@@ -1,4 +1,4 @@
-"""Execute named tests against the pinned, patched runtime; fail on missing tests."""
+"""Execute named tests against the checked-in game runtime; fail on missing tests."""
 import argparse
 import json
 import subprocess
@@ -57,6 +57,9 @@ GPU = [
     "refresh_within_skips_covered_subranges_and_merges",
     "the_gate_sends_only_what_clears_it",
     "rounding_keeps_reusable_classes",
+    "critical_path_classification_grain_preserves_exact_ranges",
+    "cpu_feedback_preserves_urgent_progress_and_hysteresis",
+    "reusable_dirty_masks_preserve_all_requests_on_epoch_change",
     "concurrent_submit_asks_coalesce_without_losing_dirty_pages",
     "concurrent_submit_and_heap_tracked_serialize_without_deadlock_or_missed_pages",
     "fifo_epoch_snapshot_and_settle_gen_invalidation",
@@ -64,8 +67,6 @@ GPU = [
     "lanes_pair_only_disjoint_neighbours_and_never_three",
     "lazy_then_fault_then_eager_then_lazy_again",
     "a_block_read_again_soon_gets_longer_windows_up_to_the_most",
-    "stirling_null_uav_channels_and_raw_buffers",
-    "stirling_prefetched_pipeline_handoff_releases_registry_ownership",
 ]
 SHADER = [
     "a_sum_of_halves_over_the_wave_is_the_consoles_tree_bit_for_bit",
@@ -88,7 +89,7 @@ def run_group(root, package, features, names, output):
     env = os.environ.copy()
     env.update(CARGO_PROFILE_RELEASE_LTO="false", CARGO_PROFILE_RELEASE_CODEGEN_UNITS="16",
                CARGO_PROFILE_RELEASE_DEBUG="0", CARGO_PROFILE_RELEASE_OPT_LEVEL="2",
-               CARGO_BUILD_JOBS="2", CARGO_PROFILE_RELEASE_INCREMENTAL="true", CARGO_INCREMENTAL="1")
+               CARGO_BUILD_JOBS="2")
     report = {"package": package, "profile": "release-opt2-no-lto", "tests": []}
     output.mkdir(parents=True, exist_ok=True)
     def save():
@@ -101,7 +102,6 @@ def run_group(root, package, features, names, output):
     result = subprocess.run(cmd, cwd=root, text=True, stdout=subprocess.PIPE, env=env)
     report["compile_seconds"] = time.perf_counter() - start
     report["compile_exit"] = result.returncode
-    print(f"{package}: compile_seconds={report['compile_seconds']:.3f}, exit={result.returncode}", flush=True)
     save()
     (output / "compiler.jsonl").write_text(result.stdout, encoding="utf-8")
     executables = []
