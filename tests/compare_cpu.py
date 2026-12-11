@@ -6,6 +6,7 @@ by frames, not the arithmetic mean of one-second FPS samples.
 """
 import argparse
 import json
+import math
 import re
 from pathlib import Path
 
@@ -19,6 +20,8 @@ def summarize(path, min_draws):
             if not {"compact", "frames", "draws_per_frame", "cpu_ms", "wall_ms"} <= vals.keys():
                 continue
             row = {k: float(vals[k]) for k in ("frames", "draws_per_frame", "cpu_ms", "wall_ms")}
+            if not all(math.isfinite(value) for value in row.values()):
+                raise ValueError(f"non-finite CPU window in {path}")
             if row["frames"] <= 0 or row["draws_per_frame"] < min_draws or row["wall_ms"] <= 0 or row["cpu_ms"] < 0:
                 continue
             row["compact"] = vals["compact"]

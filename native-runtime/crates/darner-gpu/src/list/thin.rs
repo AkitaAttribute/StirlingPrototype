@@ -633,9 +633,10 @@ fn start() {
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(default_threads)
         .clamp(1, 32);
-    LANE_COUNT.store(threads, Release);
     SPECULATIVE_LANES.store(threads, Release);
-    for i in 0..threads {
+    let mut started = 0;
+    for _ in 0..threads {
+        let i = started;
         let worker = move || {
             crate::cores::keep_list_worker("darner-list");
             crate::queue::no_drain_here();
@@ -657,9 +658,14 @@ fn start() {
         };
         if let Err(e) = std::thread::Builder::new().name(format!("darner-list-{i}")).spawn(worker) {
             tracing::warn!(error = %e, "a thread less to translate lists");
+        } else {
+            started += 1;
         }
     }
-    tracing::info!(threads, "list calls are written down and translated by threads of ours (DARNER_THIN=1)");
+    if started == 0 { crate::host::fail(format_args!("no list translation workers could start")); }
+    LANE_COUNT.store(started, Release);
+    SPECULATIVE_LANES.store(started, Release);
+    tracing::info!(threads=started, "list calls are written down and translated by threads of ours (DARNER_THIN=1)");
 }
 
 /// The recordings of submitted lists, in order (one that was not begun is left
