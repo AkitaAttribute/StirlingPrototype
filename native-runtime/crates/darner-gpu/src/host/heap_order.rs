@@ -103,7 +103,7 @@ fn steps(passes: &[Pass]) -> (Vec<Step>, u64) {
 /// release, 63 ms a second, 3.2 ms a frame under the submission lock, the
 /// title 4.8 ms a frame longer at presents, five times as many frames over
 /// 50 ms ("feels heavy" at the same frame rate).
-pub(crate) fn take_into(first: &HostList, skipped: bool) {
+pub(crate) fn take_into(first: &HostList, skipped: bool) -> bool {
     let taken = if skipped { QUEUED.take(crate::texture::hoist::wait_limit()) } else { QUEUED.take_queued() };
     let us = taken.waited.as_micros() as u64;
     if us > 0 {
@@ -113,13 +113,14 @@ pub(crate) fn take_into(first: &HostList, skipped: bool) {
     }
     STATS[8].fetch_add(u64::from(taken.timed_out), Ordering::Relaxed);
     if taken.items.is_empty() {
-        return;
+        return false;
     }
     let (steps, bytes) = steps(&taken.items);
     STATS[2].fetch_add(taken.items.len() as u64, Ordering::Relaxed);
     STATS[3].fetch_add(steps.len() as u64, Ordering::Relaxed);
     STATS[4].fetch_add(bytes, Ordering::Relaxed);
     first.deferred().copies.splice(0..0, steps);
+    true
 }
 
 /// The five-second line (when on).

@@ -11959,7 +11959,7 @@ impl Host {
         crate::copystat::submission_begins();
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
-        let mut stage = crate::timeline::span("submit: the submission lock");
+        let mut stage = crate::timeline::span("submit: immutable span plan");
         let mut sub_timing = (late && submission_timing()).then(|| SubmissionTiming::new(called, runs.len(), parts.len() + 1));
         let mut next = |name| {
             stage.next(name);
@@ -11967,6 +11967,17 @@ impl Host {
                 timing.next(name);
             }
         };
+        // Closed lists are immutable until this submission changes them.
+        // Plan spans outside the ordered submission section; never move the
+        // actual memory reads, ownership transitions or fence publication.
+        let mut batch = Batch::reused();
+        let mut spans_prepared = crate::watch::once();
+        if spans_prepared {
+            let began = std::time::Instant::now();
+            batch.copy_spans(runs);
+            PRELOCK_PLAN_NS.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        next("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         // What goes to the queue from here goes behind what was published
         // (with `DARNER_SUBMIT_SPLIT` unset nothing ever is, and this
@@ -11981,7 +11992,9 @@ impl Host {
         if let Some(first) = runs.first()
             && heap_order::on()
         {
-            heap_order::take_into(first, runs.iter().any(|r| r.deferred().skipped_heap_pass));
+            if heap_order::take_into(first, runs.iter().any(|r| r.deferred().skipped_heap_pass)) {
+                spans_prepared = false;
+            }
         }
         next("submit: upscaling bookkeeping");
         // Upscalings these lists recorded, in submission order: the next
@@ -12009,13 +12022,12 @@ impl Host {
         let first_heaps = (late && heaps_mark == 0 && heap_sync_first()).then(crate::descriptor::begin_sync_heaps);
         let ahead = Split::begin();
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        let mut batch = Batch::reused();
         // `DARNER_SUBMIT_PIPE=1`: single-source `GetWriteWatch` collector
         // thread overlapped with `card_steps` / `sweep` below. Supersedes
         // `DARNER_ASK_FIRST` when enabled so two threads never race `ask_once`.
         let pipe_early = late && watch_pipe::on() && crate::watch::once() && !upcheck::on();
         let mut early_watch = if pipe_early {
-            batch.copy_spans(runs);
+            if !spans_prepared { batch.copy_spans(runs); spans_prepared = true; }
             let Batch { spans, ranges, .. } = &mut batch;
             ranges.clear();
             ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
@@ -12031,7 +12043,7 @@ impl Host {
         // thread of its own, beside the planning and the look at flights
         // below; it is waited for where it was made before.
         let asked_first = (!pipe_early && late && crate::watch::first() && !upcheck::on()).then(|| {
-            batch.copy_spans(runs);
+            if !spans_prepared { batch.copy_spans(runs); spans_prepared = true; }
             let Batch { spans, ranges, .. } = &mut batch;
             ranges.clear();
             ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
@@ -12210,7 +12222,7 @@ impl Host {
         // (`DARNER_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
             if (!pipe_early && asked_first.is_none()) || own.is_some() {
-                batch.copy_spans(runs);
+                if !spans_prepared || own.is_some() { batch.copy_spans(runs); }
                 let Batch { spans, ranges, .. } = &mut batch;
                 ranges.clear();
                 ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
@@ -16123,7 +16135,9 @@ fn submit_split_line(frames: f64) {
     let filter:[f64;4]=std::array::from_fn(|i|REFRESH_FILTER[i].swap(0,Ordering::Relaxed)as f64/frames);
     tracing::info!(target:"stirling::refresh_filter",classified_per_frame=filter[0],
         skipped_per_frame=filter[1],invalidated_batches_per_frame=filter[2],
-        filter_ms_per_frame=filter[3]/1e6,"in-place epoch-validated refresh classifier");
+        filter_ms_per_frame=filter[3]/1e6,
+        prelock_plan_ms_per_frame=PRELOCK_PLAN_NS.swap(0,Ordering::Relaxed) as f64/frames/1e6,
+        "in-place epoch-validated refresh classifier");
     scoped_line(frames);
     watch_pipe::log_line(frames);
 }
@@ -16405,6 +16419,7 @@ fn sift_indexed(
         !spans[*idx].0.nothing_new_with(ahead,*from,*to-*from));
 }
 
+static PRELOCK_PLAN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REFRESH_FILTER:[std::sync::atomic::AtomicU64;4]=[const{std::sync::atomic::AtomicU64::new(0)};4];
 fn sift_refreshes<T:Sync>(items:&mut Vec<T>,journal_generation:u64,parallel:bool,dirty:impl Fn(&T)->bool+Sync){
     use std::sync::atomic::AtomicU64;
@@ -16417,8 +16432,9 @@ fn sift_refreshes<T:Sync>(items:&mut Vec<T>,journal_generation:u64,parallel:bool
     let (skipped,stable)=crate::stirling_renderer::retain_dirty(items,&mut masks,||{
         initial.valid(crate::stirling_coherence::Epoch{writes:crate::watch::current_write_epoch(),mapping:crate::watch::changes(),journal:crate::watch::stirling_journal_generation()})
     },dirty,|n,work|{
-        if parallel&&n>=4{crate::shadow::wide_each_scoped(n,1,work);}
-        else{work(0,n);}
+        let grain = crate::stirling_renderer::classification_grain(n, crate::shadow::wide_threads());
+        if parallel && grain < n { crate::shadow::wide_each_scoped(n, grain, work); }
+        else { work(0,n); }
     });
     MASKS.with(|m|*m.borrow_mut()=masks);
     if skipped!=0{FLUSHES[2].fetch_add(skipped as u64,Ordering::Relaxed);}
@@ -17095,8 +17111,7 @@ impl Batch {
         let started = std::time::Instant::now();
         if !due.is_empty() {
             self.ensure_ahead_snap();
-            let ahead_snap = &self.ahead_snap;
-            due.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
+            due = sift_spans(due, &self.ahead_snap, self.ahead_gen);
         }
         if due.is_empty() {
             let ns = started.elapsed().as_nanos() as u64;

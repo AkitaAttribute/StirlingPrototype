@@ -114,6 +114,13 @@ pub(crate) fn classify(n:usize,stable:impl Fn()->bool,clean:impl Fn(usize)->bool
     (0..n).map(|i|masks[i/64].load(Relaxed)&(1u64<<(i%64))!=0).collect()
 }
 
+/// Avoid waking workers for fewer than 512 ranges. Group cheap predicates
+/// into roughly two chunks per helper instead of atomically claiming each word.
+pub(crate) fn classification_grain(words: usize, workers: usize) -> usize {
+    if words < 8 || workers == 0 { return words.max(1); }
+    words.div_ceil(workers.saturating_mul(2).max(1)).max(2)
+}
+
 /// Keep dirty requests in their original storage and ordering. One mask per
 /// 64 requests, reusable across flushes. An unstable journal retains ALL
 /// requests, including ranges that happened to look clean.
@@ -208,6 +215,26 @@ mod tests{
         v.invalidate(4096,8192,&[3*4096],4096);
         assert!(!v.indexed);assert!(v.buckets.is_empty());
         assert!(!v.contains_key(&1));assert!(!v.contains_key(&3));assert_eq!(v.len(),62);
+    }
+    #[test]
+    fn critical_path_classification_grain_preserves_exact_ranges() {
+        for n in [0usize, 1, 63, 64, 127, 511, 512, 10014, 10728] {
+            for workers in [0, 1, 4, 8, 16] {
+                let mut items: Vec<_> = (0..n).collect();
+                let expected: Vec<_> = items.iter().copied().filter(|i| i % 10 == 0).collect();
+                let mut masks = Vec::new();
+                let (skipped, stable) = retain_dirty(&mut items, &mut masks, || true,
+                    |i| i % 10 == 0, |words, work| {
+                        let grain = classification_grain(words, workers);
+                        for start in (0..words).step_by(grain) {
+                            work(start, (start + grain).min(words));
+                        }
+                    });
+                assert!(stable);
+                assert_eq!(skipped, n - expected.len());
+                assert_eq!(items, expected);
+            }
+        }
     }
     #[test]fn reusable_dirty_masks_preserve_all_requests_on_epoch_change(){
         let mut masks=Vec::new();
