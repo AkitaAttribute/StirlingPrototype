@@ -137,6 +137,55 @@ impl RasterPacket {
         false
     }
 }
+/// A reusable packet for consecutive, independent root state setters.
+/// No pointer or command list is cached. Only overwritten state before any
+/// observer is eliminated, and a different kind or constant offset is a
+/// boundary for that slot. Collisions merely lose an optimization.
+pub(crate) struct RootPacket { slots: [Option<(u64,usize)>; 32] }
+impl Default for RootPacket {
+    fn default()->Self { Self { slots:[None;32] } }
+}
+impl RootPacket {
+    pub(crate) fn clear(&mut self) { self.slots.fill(None); }
+    pub(crate) fn replace(&mut self, words:&mut [u64], stage:u64, op:u64, args:&[u64])->bool {
+        if !(2..=3).contains(&args.len()) { self.clear(); return false; }
+        let key=(args[0]<<1)|stage;
+        let entry=&mut self.slots[(key as usize)%32];
+        let header=op|((args.len() as u64)<<16);
+        if let Some((old,at))=*entry {
+            if old==key && words.get(at)==Some(&header) {
+                if let Some(dst)=words.get_mut(at+1..at+1+args.len()) {
+                    if dst[0]==args[0] && (args.len()==2 || dst[2]==args[2]) {
+                        dst.copy_from_slice(args);
+                        return true;
+                    }
+                }
+            }
+        }
+        *entry=Some((key,words.len()));
+        false
+    }
+}
+#[cfg(test)]
+#[test]
+fn root_packets_keep_last_value_without_crossing_boundaries() {
+    let mut p=RootPacket::default();
+    let mut w=Vec::new();
+    fn put(p:&mut RootPacket,w:&mut Vec<u64>,stage:u64,op:u64,args:&[u64]) {
+        if !p.replace(w,stage,op,args) { w.push(op|((args.len() as u64)<<16));w.extend_from_slice(args); }
+    }
+    put(&mut p,&mut w,0,7,&[0,10]);
+    put(&mut p,&mut w,1,8,&[0,20]);
+    put(&mut p,&mut w,0,7,&[0,30]);
+    assert_eq!(w.len(),6);assert_eq!(w[2],30);assert_eq!(w[5],20);
+    put(&mut p,&mut w,0,9,&[0,50,1]);
+    put(&mut p,&mut w,0,9,&[0,60,2]);
+    put(&mut p,&mut w,0,9,&[0,70,2]);
+    assert_eq!(w.len(),14);assert_eq!(w[12],70);
+    p.clear();
+    put(&mut p,&mut w,0,9,&[0,80,2]);
+    assert_eq!(w.len(),18);
+}
 /// One writer per 64 work items; no per-item atomic RMW or allocation.
 /// Classification remains exact: the caller supplies its authoritative predicate.
 pub(crate) fn classify_word(n: usize, word: usize, mut dirty: impl FnMut(usize) -> bool) -> u64 {

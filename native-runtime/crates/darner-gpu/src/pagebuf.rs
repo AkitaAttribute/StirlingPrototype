@@ -233,7 +233,17 @@ pub(crate) fn three() -> bool {
 
 /// [`on`] in mode 4: mode 3 and hot pages on the card (`crate::hotpages`).
 pub(crate) fn four() -> bool {
-    on() && mode() == 4
+    on() && hot_mode()
+}
+
+/// The high-memory adapter path can retain hot tiles even with the existing
+/// mode-3 configuration. Decide once after host initialization, not per tile.
+fn hot_mode()->bool {
+    if mode()==4 { return true; }
+    if mode()!=3 { return false; }
+    static HOT: OnceLock<bool> = OnceLock::new();
+    *HOT.get_or_init(|| std::env::var_os("STIRLING_HOT_VRAM").is_none_or(|v| v!="0")
+        && crate::host::host().and_then(|h|h.video_memory()).is_some_and(|[budget,..]|budget>=20<<30))
 }
 
 /// The adapter's tier of tiled resources (0: none, or the query failed).
@@ -263,7 +273,7 @@ fn card_most() -> u64 {
     *MOST.get_or_init(|| match std::env::var("DARNER_PAGE_BUFFERS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
         Some(mb) => mb << 20,
         None if mode() == 2 => crate::shadow::paged_card_most(),
-        None => 2048 << 20,
+        None => crate::host::host().and_then(|h|h.video_memory()).map_or(2048<<20, |[budget,..]| (budget/4).clamp(2048<<20,6144<<20)),
     })
 }
 
@@ -498,7 +508,7 @@ fn card_room() -> bool {
         return false;
     }
     match crate::host::host().and_then(|h| h.video_memory()) {
-        Some([budget, used, ..]) => used + HEAP_BYTES <= crate::shadow::copy_line(budget),
+        Some([budget, used, ..]) => used.saturating_add(HEAP_BYTES) <= crate::shadow::copy_line(budget).min(budget.saturating_sub((budget/10).max(512<<20))),
         None => true,
     }
 }
@@ -936,7 +946,7 @@ impl Paged {
         let words = (tiles as usize).div_ceil(64);
         let bits = || vec![0u64; words];
         // Mode 4 keeps its counts for windows only (they are the ones written straight in).
-        let hot = mode() == 4 && class == Class::Windows;
+        let hot = hot_mode() && class == Class::Windows;
         let n = if hot { tiles as usize } else { 0 };
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(size, Ordering::Relaxed);

@@ -424,6 +424,17 @@ pub(crate) mod certificates {
                 mapping & 1 != 0 || version != self.version() { return; }
             let _one = self.serial.lock().unwrap_or_else(|e| e.into_inner());
             if version != self.version() { return; }
+            // Preserve adjoining proven intervals, but only within exactly
+            // the same producer and mapping epoch. Never bridge an unknown gap.
+            let (mut from,mut to)=(from,to);
+            let (old_from,old_to)=(self.from.load(Ordering::Relaxed),self.to.load(Ordering::Relaxed));
+            if self.seq.load(Ordering::Relaxed)!=0 &&
+                self.local.load(Ordering::Relaxed)==version.local &&
+                self.unknown.load(Ordering::Relaxed)==version.unknown &&
+                self.mapping.load(Ordering::Relaxed)==mapping &&
+                old_from<old_to && old_from<=to && from<=old_to {
+                from=from.min(old_from);to=to.max(old_to);
+            }
             self.seq.fetch_add(1, Ordering::AcqRel);
             self.from.store(from, Ordering::Relaxed);
             self.to.store(to, Ordering::Relaxed);
@@ -454,9 +465,14 @@ pub(crate) mod certificates {
             if !Certificate::eligible(a,b) { return None; }
             let slots=self.slots.get_or_init(||Box::new(std::array::from_fn(|_|OnceLock::new())));
             let key=(a/PAGE).wrapping_mul(0x9e3779b1) ^ (b.div_ceil(PAGE)).rotate_left(7);
-            let slot=&slots[key%slots.len()];
-            let cert=slot.get_or_init(||Certificate::new(a,b));
-            (cert.first==a/PAGE && cert.last==b.div_ceil(PAGE)).then_some(cert)
+            // Aligned buckets share low address bits; probe all slots rather
+            // than losing every bucket that hashes to the same location.
+            for offset in 0..slots.len() {
+                let slot=&slots[(key.wrapping_add(offset))%slots.len()];
+                let cert=slot.get_or_init(||Certificate::new(a,b));
+                if cert.first==a/PAGE && cert.last==b.div_ceil(PAGE) { return Some(cert); }
+            }
+            None
         }
         pub(crate) fn invalidate(&self) {
             if let Some(slots)=self.slots.get() {

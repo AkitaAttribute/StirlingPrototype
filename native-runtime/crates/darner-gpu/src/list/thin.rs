@@ -112,6 +112,7 @@ pub(super) struct Front {
     /// Where in `words` the call [`Self::put`] wrote last begins.
     last: Option<usize>,
     packet: crate::stirling_arch::RasterPacket,
+    root_packet: crate::stirling_arch::RootPacket,
     changes: crate::stirling_changes::StateChanges,
     bindings: bindings::Journal,
 }
@@ -136,6 +137,7 @@ impl Front {
         self.changes.clear();
         self.bindings.invalidate();
         self.packet.clear();
+        self.root_packet.clear();
     }
 
     /// Begins a recording, with `pipeline` bound.
@@ -188,6 +190,7 @@ impl Front {
         let words = std::mem::take(&mut self.words);
         self.last = None;
         self.packet.clear();
+        self.root_packet.clear();
         let draw = words.first().is_some_and(|&w| {
             let op = w & 0xffff;
             op == Plain::DRAW as u64 || op == Plain::DRAW_INDEXED as u64 || op == Plain::EXECUTE_INDIRECT as u64
@@ -244,6 +247,23 @@ impl Front {
             if self.changes.repeated(op,slot,offset,args){REPEATS.fetch_add(1,Relaxed);return;}
         }else{self.changes.clear();}
         }
+        // Fold overwritten root setters only within a contiguous root packet.
+        // Calls are pure guest state changes; every observer and variable
+        // length constant update closes the packet.
+        if binding_journal() && !self.here {
+            let stage=match op {
+                n if n==Plain::COMPUTE_TABLE as u64 || n==Plain::COMPUTE_VIEW as u64 || n==Plain::COMPUTE_CONSTANT as u64=>Some(0),
+                n if n==Plain::GRAPHICS_TABLE as u64 || n==Plain::GRAPHICS_VIEW as u64 || n==Plain::GRAPHICS_CONSTANT as u64=>Some(1),
+                _=>None,
+            };
+            if let Some(stage)=stage {
+                if self.root_packet.replace(&mut self.words,stage,op,args) {
+                    self.packet.clear();
+                    REPEATS.fetch_add(1,Relaxed);
+                    return;
+                }
+            } else { self.root_packet.clear(); }
+        } else { self.root_packet.clear(); }
         // Fold only independent raster setters before any observable operation.
         let slot = match op {
             n if n == Plain::TOPOLOGY as u64 => Some(0),
@@ -288,6 +308,7 @@ impl Front {
         self.last = None;
         self.changes.clear();
         self.packet.clear();
+        self.root_packet.clear();
         self.words.push(0);
         self.words.extend_from_slice(args);
         for blob in blobs {
@@ -316,6 +337,7 @@ impl Front {
         let words = std::mem::replace(&mut self.words, fresh);
         self.last = None;
         self.packet.clear();
+        self.root_packet.clear();
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
             let mut inner = held(&recording.inner);
