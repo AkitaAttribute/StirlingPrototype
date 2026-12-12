@@ -385,7 +385,9 @@ pub(crate) fn line(frames: f64) {
 
 /// A list of `kind` begins here: the first timestamp of a pair.
 pub(crate) fn begin(list: &ID3D12GraphicsCommandList, kind: Kind) -> Span {
-    if !on() || matches!(kind, Kind::Own(_)) && !times() {
+    // Timestamp frequencies belong to their queue. The direct-queue meter
+    // cannot interpret timestamps produced by a separate compute queue.
+    if unsafe { list.GetType() } != D3D12_COMMAND_LIST_TYPE_DIRECT || !on() || matches!(kind, Kind::Own(_)) && !times() {
         return Span::NONE;
     }
     let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
