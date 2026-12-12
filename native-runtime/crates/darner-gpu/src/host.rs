@@ -19203,7 +19203,13 @@ fn frame_times_line(intervals: &mut Vec<f32>) {
         return;
     }
     intervals.sort_unstable_by(f32::total_cmp);
-    if let Some((p99, low)) = crate::stirling_policy::frame_tail(intervals) {
+    // A single frame taking over a second is particularly important to
+    // retain in a stutter benchmark; never lose that window's sample.
+    let tail=crate::stirling_policy::frame_tail(intervals).or_else(|| {
+        (intervals.len()==1 && intervals[0].is_finite() && intervals[0]>0.0)
+            .then(||(intervals[0],1000.0/intervals[0]))
+    });
+    if let Some((p99, low)) = tail {
         let packed = (u64::from(p99.to_bits()) << 32) | u64::from(low.to_bits());
         STIRLING_FRAME_TAIL.store(packed, std::sync::atomic::Ordering::Relaxed);
         tracing::info!(target: "stirling::performance", p99_ms = p99, low_1pct_fps = low, intervals_ms = ?intervals, "rendered frame tail");

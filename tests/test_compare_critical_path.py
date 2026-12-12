@@ -1,4 +1,7 @@
 import unittest
+import tempfile
+from pathlib import Path
+from compare_cpu import summarize
 from compare_critical_path import compare
 
 
@@ -29,6 +32,21 @@ class CriticalPathGate(unittest.TestCase):
     def test_mismatched_draws_mode_and_short_capture_fail(self):
         for diff in (dict(draws_per_frame=4000.), dict(mode="false"), dict(samples=10)):
             self.assertFalse(compare(self.base, self.candidate(fps=14., **diff), 16)["pass"])
+    def test_pooled_tails_include_single_frame_stalls(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "game.log"
+            windows = ([10.] * 100, [900.])
+            lines = []
+            for i, samples in enumerate(windows):
+                stamp = f"2026-12-12T03:00:0{i}.000000Z"
+                lines.append(f"{stamp} INFO stirling::performance: rendered frame tail p99_ms={max(samples)} low_1pct_fps={1000/max(samples)} intervals_ms={samples}")
+                lines.append(f"{stamp} INFO stirling::cpu_budget: process CPU budget compact=true frames={len(samples)} draws_per_frame=5000 cpu_ms=500 wall_ms=1000")
+            path.write_text("\n".join(lines), encoding="utf-8")
+            result = summarize(path, 4000)
+            self.assertEqual(result["tail_method"], "pooled")
+            self.assertEqual(result["tail_frames"], 101)
+            self.assertEqual(result["p99_ms"], 10.)
+            self.assertAlmostEqual(result["low_1pct_fps"], 2000/910)
     def test_invalid_telemetry_rejected(self):
         with self.assertRaises(ValueError):
             compare(self.base, self.candidate(fps=float("nan")), 16)
