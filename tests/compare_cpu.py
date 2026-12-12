@@ -17,7 +17,9 @@ def summarize(path, min_draws):
         for line in f:
             if "stirling::performance" in line and "rendered frame tail" in line:
                 match = re.search(r"p99_ms=([^\s]+) low_1pct_fps=([^\s]+)", line)
-                tail = (line.split()[0], float(match[1]), float(match[2])) if match else None
+                intervals = re.search(r"intervals_ms=(\[[^\]]*\])", line)
+                raw = json.loads(intervals[1]) if intervals else []
+                tail = (line.split()[0], float(match[1]), float(match[2]), raw) if match else None
             if "stirling::cpu_budget" not in line or "process CPU budget" not in line:
                 continue
             # The tail and CPU sample share the same report window; require
@@ -34,11 +36,13 @@ def summarize(path, min_draws):
             row["compact"] = vals["compact"]
             if sample_tail is not None:
                 from datetime import datetime
-                t, p99, low = sample_tail
+                t, p99, low, raw = sample_tail
                 delta = (datetime.fromisoformat(line.split()[0].replace("Z","+00:00")) -
                          datetime.fromisoformat(t.replace("Z","+00:00"))).total_seconds()
                 if 0 <= delta <= .25 and all(math.isfinite(x) and x > 0 for x in (p99,low)):
                     row.update(p99_ms=p99, low_1pct_fps=low)
+                    if len(raw) == row["frames"] and all(isinstance(x,(int,float)) and math.isfinite(x) and x > 0 for x in raw):
+                        row["intervals_ms"] = raw
             rows.append(row)
     if not rows:
         raise ValueError(f"no gameplay CPU windows in {path}")
@@ -53,8 +57,13 @@ def summarize(path, min_draws):
     def quantile(key, fraction):
         values = sorted(r[key] for r in tails)
         return values[max(0, math.ceil(len(values)*fraction)-1)] if values else None
-    return {"tail_samples": len(tails), "p99_ms": quantile("p99_ms", .90),
-            "low_1pct_fps": quantile("low_1pct_fps", .10),
+    pooled = sorted(x for r in rows for x in r.get("intervals_ms", []))
+    exact = len(pooled) == frames and len(pooled) >= 100
+    n = math.ceil(len(pooled) / 100)
+    return {"tail_samples": len(tails), "tail_method": "pooled" if exact else "window",
+            "tail_frames": len(pooled),
+            "p99_ms": pooled[math.ceil(.99 * len(pooled)) - 1] if exact else quantile("p99_ms", .90),
+            "low_1pct_fps": 1000 * n / sum(pooled[-n:]) if exact else quantile("low_1pct_fps", .10),
             "mode": modes.pop(), "samples": len(rows), "frames": frames, "cpu_ms_per_frame": cpu/frames,
             "mean_cpu_cores": cpu/wall, "fps": frames*1000/wall,
             "draws_per_frame": sum(r["draws_per_frame"]*r["frames"] for r in rows)/frames}
