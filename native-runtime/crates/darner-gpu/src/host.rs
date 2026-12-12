@@ -8150,6 +8150,12 @@ fn fence_short(context: &str, completed: u64, target: u64) -> String {
 ///
 /// `event` is the calling thread's own, never closed while it waits.
 unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, context: &str) {
+    // Avoid a kernel wait if the exact fence finished during CPU work.
+    let completed=unsafe { fence.GetCompletedValue() };
+    if fence_reached(completed,target) { return; }
+    if completed==u64::MAX {
+        fail(format_args!("{}",fence_short(context,completed,target)));
+    }
     // SAFETY: the caller's fence and event, alive for the whole wait.
     if let Err(e) = unsafe { fence.SetEventOnCompletion(target, event) } {
         fail(format_args!(
@@ -10927,8 +10933,9 @@ impl Host {
         };
         let wait_for_fetch = || {
             let waiting = fetch_fence_time.is_some().then(Instant::now);
-            // SAFETY: this thread owns the event and armed it for this fetch.
-            unsafe { WaitForSingleObject(event, INFINITE) };
+            // SAFETY: this thread owns the event; publish only after the
+            // exact readback fence, including the device-removal check.
+            unsafe { wait_host_fence(&fence,sent,event,"relay readback") };
             if let (Some(waiting), Some(elapsed)) = (waiting, fetch_fence_time) {
                 *elapsed = waiting.elapsed();
             }
@@ -10940,8 +10947,25 @@ impl Host {
             (|| -> windows::core::Result<u64> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
-                for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
-                    { let _m = crate::marks::copy(&*list, "ours: relay card back"); list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64); }
+                let logical = check.as_ref().map_or(&pieces, |c| &c.copies);
+                let transfers = crate::stirling_coherence::contiguous_copies(
+                    logical.iter().map(|(shadow,lo,hi,at)|(&shadow.buffer,*lo as u64,*at,(*hi-*lo) as u64)),
+                    |a,b| a.as_raw()==b.as_raw());
+                let mut recorded=0u64;
+                for (source,lo,at,len) in transfers {
+                    let _m=crate::marks::copy(&*list,"ours: relay card back");
+                    list.CopyBufferRegion(&buffer,at,source,lo,len);
+                    recorded+=1;
+                }
+                // Preserve the original pieces for torn checks and merges.
+                static LOGICAL:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+                static RECORDED:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+                let old=LOGICAL.fetch_add(logical.len() as u64,Ordering::Relaxed);
+                let actual=RECORDED.fetch_add(recorded,Ordering::Relaxed)+recorded;
+                let all=old+logical.len() as u64;
+                if old==0 || old/16384!=all/16384 {
+                    tracing::info!(target:"stirling::readback",logical_pieces=all,recorded_copies=actual,
+                        copies_saved=all.saturating_sub(actual),"exact readback transfer batching");
                 }
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
@@ -10951,7 +10975,6 @@ impl Host {
                     queue.ExecuteCommandLists(&lists);
                     queue.Signal(&fence, sent)?;
                     meanwhile();
-                    fence.SetEventOnCompletion(sent, event)?;
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(None);
                     wait_for_fetch();
@@ -10967,7 +10990,6 @@ impl Host {
                 self.card_sent();
                 self.queue.Signal(&fence, sent)?;
                 meanwhile();
-                fence.SetEventOnCompletion(sent, event)?;
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(None);
                 wait_for_fetch();
@@ -11340,8 +11362,11 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
-                    for &(i, lo, hi, at) in &pieces {
-                        { let _m = crate::marks::copy(&*list, "ours: card back"); list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64); }
+                    for (source,lo,at,len) in crate::stirling_coherence::contiguous_copies(
+                        pieces.iter().map(|&(i,lo,hi,at)|(&plan.ranges[i].shadow.buffer,lo as u64,at,(hi-lo) as u64)),
+                        |a,b| a.as_raw()==b.as_raw()) {
+                        let _m=crate::marks::copy(&*list,"ours: card back");
+                        list.CopyBufferRegion(fetched,at,source,lo,len);
                     }
                     list.Close()?;
                     before_send(&self.queue);
@@ -11349,9 +11374,8 @@ impl Host {
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
-                    self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
-                    WaitForSingleObject(self.event, INFINITE);
+                    wait_host_fence(&self.fence,*submitted,self.event,"card back");
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -22241,14 +22265,21 @@ pub(crate) fn uav_barrier(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
 pub(crate) fn scoped_uav_barriers<'a>(
     resources: impl IntoIterator<Item = &'a ID3D12Resource>,
 ) -> Vec<D3D12_RESOURCE_BARRIER> {
+    // Keep small batches linear; use indexed membership for larger
+    // batches without changing their first-seen order.
     let mut seen: Vec<*mut std::ffi::c_void> = Vec::new();
+    let mut index:Option<std::collections::HashSet<*mut std::ffi::c_void>>=None;
     let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
     for res in resources {
         let raw = res.as_raw();
-        if !seen.contains(&raw) {
+        let new=if let Some(index)=index.as_mut(){index.insert(raw)}
+        else if seen.contains(&raw){false}
+        else{
             seen.push(raw);
-            barriers.push(uav_barrier(res));
-        }
+            if seen.len()==32 {index=Some(seen.iter().copied().collect());}
+            true
+        };
+        if new {barriers.push(uav_barrier(res));}
     }
     barriers
 }

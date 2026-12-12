@@ -59,9 +59,49 @@ pub(crate) fn scatter_packets(packets: impl IntoIterator<Item=(u64,u32)>) -> imp
     })
 }
 
+/// Merge consecutive copy commands only when both byte intervals touch
+/// and their resource identity matches. Logical publication records remain
+/// separate; no gaps are read and no commands are reordered.
+pub(crate) fn contiguous_copies<K: Copy>(
+    copies: impl IntoIterator<Item=(K,u64,u64,u64)>,
+    same: impl Fn(K,K)->bool,
+)->impl Iterator<Item=(K,u64,u64,u64)> {
+    let mut pending=copies.into_iter().filter(|&(_,_,_,len)|len!=0).peekable();
+    std::iter::from_fn(move || {
+        let (key,src,dst,mut len)=pending.next()?;
+        while let Some(&(next,from,to,n))=pending.peek(){
+            let Some(joined)=len.checked_add(n) else {break};
+            if !same(key,next) || src.checked_add(len)!=Some(from)
+                || dst.checked_add(len)!=Some(to)
+                || src.checked_add(joined).is_none() || dst.checked_add(joined).is_none() {break;}
+            pending.next();
+            len=joined;
+        }
+        Some((key,src,dst,len))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn contiguous_readback_preserves_resource_identity_and_byte_order(){
+        let input=[(1,0,0,32),(1,32,32,32),(1,64,64,16),(1,96,80,16),
+            (2,112,96,16),(2,128,128,16),(2,144,144,16),(1,176,160,8),
+            (1,184,168,0),(1,184,168,8)];
+        let got=contiguous_copies(input,|a,b|a==b).collect::<Vec<_>>();
+        assert_eq!(got,vec![(1,0,0,80),(1,96,80,16),(2,112,96,16),
+            (2,128,128,32),(1,176,160,16)]);
+        let expand=|p:&[(u32,u64,u64,u64)]|p.iter().flat_map(|&(r,s,d,n)|
+            (0..n).map(move |i|(r,s+i,d+i))).collect::<Vec<_>>();
+        assert_eq!(expand(&input),expand(&got));
+        assert_eq!(contiguous_copies([(1,u64::MAX-3,0,3),(1,u64::MAX,3,1)],|a,b|a==b).count(),2);
+    }
+    #[test] fn contiguous_readback_reduces_small_copy_batches(){
+        let pieces=(0..320u64).map(|i|(i/8,i*4096,i*4096,4096)).collect::<Vec<_>>();
+        let runs=contiguous_copies(pieces.iter().copied(),|a,b|a==b).collect::<Vec<_>>();
+        assert_eq!(runs.len(),40);
+        assert_eq!(runs.iter().map(|r|r.3).sum::<u64>(),320*4096);
+    }
     #[test] fn dirty_snapshot_invalidates_on_every_epoch_change(){
         let a=Epoch{writes:7,mapping:9,journal:11};
         assert!(a.valid(a));
