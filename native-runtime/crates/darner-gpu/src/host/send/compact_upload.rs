@@ -3,6 +3,25 @@
 pub(crate) const LIMIT: u64 = 1 << 28;
 pub(crate) const HEADER: u64 = 8;
 pub(crate) const CHUNK_RANGES:usize=256;
+/// Keep enough independent jobs for dynamic load balancing, but amortize
+/// the shared atomic claim and per-job tracing on large exact-run batches.
+pub(crate) fn task_grain(tasks:usize)->usize {
+    (tasks/48).clamp(1,8)
+}
+#[cfg(test)]
+#[test]
+fn grouped_work_covers_each_chunk_once() {
+    for count in [0usize,1,47,48,95,96,127,384,385,1027] {
+        let grain=task_grain(count);
+        let mut seen=vec![0u8;count];
+        for group in (0..count.div_ceil(grain)).rev() {
+            for i in group*grain..((group+1)*grain).min(count) { seen[i]+=1; }
+        }
+        assert!(seen.iter().all(|&n|n==1));
+    }
+    assert_eq!(task_grain(47),1);
+    assert_eq!(task_grain(1027),8);
+}
 /// Prefix counts give each independent worker disjoint header and payload
 /// intervals without storing a second per-range packet plan.
 #[derive(Clone,Copy,Default,Debug,PartialEq,Eq)]

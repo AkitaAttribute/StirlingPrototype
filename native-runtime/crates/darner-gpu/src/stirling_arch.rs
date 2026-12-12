@@ -116,6 +116,11 @@ pub(crate) struct ReserveAdmission {
     pending: bool,
     trial_ms: f64,
     trial_draws: f64,
+    trial_starvation: f64,
+    trial_sum: f64,
+    trial_starvation_sum: f64,
+    trial_samples: u8,
+    quiet_samples: u8,
 }
 impl ReserveAdmission {
     pub(crate) fn observe(&mut self, base:usize, active:usize, max:usize,
@@ -128,28 +133,47 @@ impl ReserveAdmission {
         let trial_matched=self.trial_draws>0. && (draws/self.trial_draws-1.).abs()<=0.1;
         let old_ms=self.previous_ms;
         self.previous_ms=ms; self.previous_draws=draws;
-        if cpu>=88. || (self.pending && trial_matched && ms>self.trial_ms*1.08) {
-            self.cooldown=5; self.pending=false;
+        // One instantaneous empty queue is not proof of spare recording
+        // capacity: the preceding window may have just drained its backlog.
+        if cpu>=88. {
+            self.cooldown=5; self.pending=false; self.quiet_samples=0;
             return active.saturating_sub(1).max(base);
         }
         if self.pending {
-            self.pending=false; self.cooldown=2;
-            // No demonstrated gain: relinquish the extra lane. A route
-            // change is not a valid comparison either.
-            if !trial_matched || ms>=self.trial_ms*0.98 {
-                self.cooldown=5;
+            if !trial_matched {
+                self.pending=false; self.cooldown=3;
                 return active.saturating_sub(1).max(base);
             }
-            return active;
+            self.trial_sum+=ms;
+            self.trial_starvation_sum+=starvation;
+            self.trial_samples+=1;
+            if self.trial_samples<3 { return active; }
+            self.pending=false;
+            let avg=self.trial_sum/f64::from(self.trial_samples);
+            let avg_starvation=self.trial_starvation_sum/f64::from(self.trial_samples);
+            // Keep capacity only for a throughput gain or less GPU starvation
+            // without a material throughput regression.
+            if avg<self.trial_ms*0.98 ||
+                (avg<=self.trial_ms*1.02 && avg_starvation<self.trial_starvation*0.90) {
+                self.cooldown=2;
+                return active;
+            }
+            self.cooldown=5;
+            return active.saturating_sub(1).max(base);
         }
+        if urgent<base && starvation<2. {
+            self.quiet_samples=self.quiet_samples.saturating_add(1);
+        } else { self.quiet_samples=0; }
         if self.cooldown>0 { self.cooldown-=1; return active; }
         if active<max && cpu<78. && ms>1000./30. && starvation>=4.
             && starvation>=ms*0.12 && urgent>=active*2 && matched && ms<=old_ms*1.10 {
             self.pending=true; self.trial_ms=ms; self.trial_draws=draws;
+            self.trial_starvation=starvation; self.trial_sum=0.;
+            self.trial_starvation_sum=0.; self.trial_samples=0; self.quiet_samples=0;
             return active+1;
         }
-        if active>base && (urgent<base || starvation<2.) {
-            self.cooldown=2;
+        if active>base && self.quiet_samples>=3 {
+            self.cooldown=2; self.quiet_samples=0;
             return active-1;
         }
         active
@@ -161,11 +185,15 @@ fn reserve_lanes_only_stay_when_matched_frames_improve() {
     let mut a=ReserveAdmission::default();
     assert_eq!(a.observe(8,8,12,66.,95.,10000.,25.,132),8);
     assert_eq!(a.observe(8,8,12,66.,95.,10000.,25.,132),9);
+    assert_eq!(a.observe(8,9,12,70.,100.,10000.,26.,0),9);
     assert_eq!(a.observe(8,9,12,70.,85.,10000.,20.,130),9);
+    assert_eq!(a.observe(8,9,12,70.,82.,10000.,19.,0),9);
     assert_eq!(a.observe(8,9,12,92.,85.,10000.,20.,130),8);
     let mut b=ReserveAdmission::default();
     assert_eq!(b.observe(8,8,12,65.,90.,10000.,25.,132),8);
     assert_eq!(b.observe(8,8,12,65.,90.,10000.,25.,132),9);
+    assert_eq!(b.observe(8,9,12,69.,90.,10000.,25.,132),9);
+    assert_eq!(b.observe(8,9,12,69.,90.,10000.,25.,0),9);
     assert_eq!(b.observe(8,9,12,69.,90.,10000.,25.,132),8);
     assert_eq!(b.observe(8,8,12,65.,90.,10000.,25.,132),8);
 }
