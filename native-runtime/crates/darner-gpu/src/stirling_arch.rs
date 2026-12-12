@@ -43,6 +43,65 @@ pub(crate) fn speculative_lanes(current: usize, total: usize, cpu_percent: f64) 
     else { current }
 }
 
+/// Runtime feedback: measure completed frame time and process CPU, not an
+/// operating-system quota. Urgent recordings always use all available workers.
+/// A high-pressure window backs off speculation; when the workload changes
+/// the previous frame-time observation is not treated as a regression.
+#[derive(Default)]
+pub(crate) struct Admission {
+    previous_ms: f64,
+    previous_draws: f64,
+    quiet: u8,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AdmissionDecision {
+    pub(crate) lanes: usize,
+    pub(crate) idle_spin: bool,
+}
+impl Admission {
+    pub(crate) const fn new() -> Self {
+        Self { previous_ms: 0., previous_draws: 0., quiet: 0 }
+    }
+    pub(crate) fn observe(&mut self, current: usize, total: usize, cpu: f64,
+        frame_ms: f64, draws: f64, urgent: usize) -> AdmissionDecision {
+        let current = current.clamp(1, total.max(1));
+        if total == 0 || !cpu.is_finite() || !frame_ms.is_finite() ||
+            !draws.is_finite() || frame_ms <= 0.0 || draws < 0.0 {
+            return AdmissionDecision { lanes: current, idle_spin: false };
+        }
+        let matched = self.previous_draws > 0.0 &&
+            (draws / self.previous_draws - 1.0).abs() <= 0.10;
+        let slower = matched && frame_ms > self.previous_ms * 1.05;
+        let faster = matched && frame_ms < self.previous_ms * 0.95;
+        self.previous_ms = frame_ms;
+        self.previous_draws = draws;
+        // Urgent work is never restricted. Slow frames while urgent work is
+        // queued indicate contention, so give it more CPU by removing speculation.
+        let pressure = cpu >= 85.0 || (cpu >= 72.0 && slower && urgent != 0);
+        let lanes = if pressure {
+            self.quiet = 0;
+            current.saturating_sub(if cpu >= 95.0 { 2 } else { 1 }).max(1)
+        } else if cpu <= 75.0 && !slower && urgent == 0 {
+            self.quiet = self.quiet.saturating_add(1);
+            if self.quiet >= 3 || faster {
+                self.quiet = 0;
+                (current + 1).min(total)
+            } else { current }
+        } else {
+            self.quiet = 0;
+            current
+        };
+        AdmissionDecision { lanes, idle_spin: cpu < 75.0 && !slower }
+    }
+}
+static ALLOW_IDLE_SPIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn idle_spin_allowed() -> bool {
+    ALLOW_IDLE_SPIN.load(Ordering::Relaxed)
+}
+pub(crate) fn set_idle_spin_allowed(value: bool) {
+    ALLOW_IDLE_SPIN.store(value, Ordering::Relaxed);
+}
+
 /// Only independent raster setters are folded within an uninterrupted packet.
 /// Root addresses, descriptor state, pipeline changes and draws are barriers.
 /// The entries are offsets, not guest pointers; clearing a packet is O(1).
@@ -105,6 +164,21 @@ mod tests {
         assert_eq!(speculative_lanes(n, 8, 60.0), 2);
         assert_eq!(speculative_lanes(8, 8, 60.0), 8);
         assert_eq!(speculative_lanes(3, 8, f64::NAN), 3);
+    }
+    #[test]
+    fn frame_feedback_removes_speculation_not_urgent_capacity() {
+        let mut a = Admission::default();
+        assert_eq!(a.observe(8, 8, 97., 80., 5000., 3),
+            AdmissionDecision { lanes: 6, idle_spin: false });
+        assert_eq!(a.observe(6, 8, 79., 90., 5000., 2).lanes, 5);
+        // A workload change does not masquerade as a scheduling regression.
+        assert_eq!(a.observe(5, 8, 79., 110., 9000., 2).lanes, 5);
+        assert_eq!(a.observe(5, 8, 65., 100., 9000., 0).lanes, 6);
+        assert_eq!(a.observe(6, 8, 65., 100., 9000., 0).lanes, 6);
+        assert_eq!(a.observe(6, 8, 65., 100., 9000., 0).lanes, 6);
+        assert_eq!(a.observe(6, 8, 65., 100., 9000., 0).lanes, 7);
+        assert_eq!(a.observe(1, 8, 99., 80., 5000., 10).lanes, 1);
+        assert!(!a.observe(1, 8, 99., 80., 5000., 10).idle_spin);
     }
     #[test]
     fn deadline_queue_promotes_once_and_preserves_both_orders() {

@@ -3797,7 +3797,7 @@ pub(crate) struct Hot(bool);
 /// Keeps the helpers awake for a while ([`passes_hot_us`]): taken where a
 /// submission's preparing begins, dropped where it ends.
 pub(crate) fn hot() -> Hot {
-    if passes_hot_us() == 0 {
+    if passes_hot_us() == 0 || (!cfg!(test) && !crate::stirling_arch::idle_spin_allowed()) {
         return Hot(false);
     }
     let workers = workers();
@@ -3822,6 +3822,7 @@ impl Drop for Hot {
 fn stay_awake(workers: &Workers) -> bool {
     let most = passes_hot_us();
     most != 0
+        && (cfg!(test) || crate::stirling_arch::idle_spin_allowed())
         && workers.hot.load(Ordering::Acquire) > 0
         && now_us().saturating_sub(workers.busy_at.0.load(Ordering::Relaxed)) < most
 }
@@ -3832,7 +3833,9 @@ fn stay_awake(workers: &Workers) -> bool {
 fn spin(there: impl Fn() -> bool) {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let most = *MOST.get_or_init(|| std::env::var("DARNER_WIDE_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
-    spin_for(most, there);
+    if cfg!(test) || crate::stirling_arch::idle_spin_allowed() {
+        spin_for(most, there);
+    }
 }
 
 /// Waits awake until `there` says so, `most` microseconds at most (0: not at

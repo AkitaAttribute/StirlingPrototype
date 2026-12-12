@@ -352,18 +352,24 @@ static LANE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 static SPECULATIVE_LANES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
 
 /// The measured process utilization controls speculative work admission.
-pub(crate) fn cpu_window(cpu_ms: f64, wall_ms: f64) {
+pub(crate) fn cpu_window(cpu_ms: f64, wall_ms: f64, frame_ms: f64, draws: f64) {
     let total = LANE_COUNT.load(Acquire);
     if total == 0 || wall_ms <= 0.0 { return; }
     let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
     let percent = 100.0 * cpu_ms / (wall_ms * logical as f64);
     let ready = held(&READY);
     let previous = SPECULATIVE_LANES.load(Acquire);
-    let next = crate::stirling_arch::speculative_lanes(previous, total, percent);
+    static CONTROL: Mutex<crate::stirling_arch::Admission> =
+        Mutex::new(crate::stirling_arch::Admission::new());
+    let decision = CONTROL.lock().unwrap_or_else(|e| e.into_inner())
+        .observe(previous, total, percent, frame_ms, draws, ready.urgent_len());
+    crate::stirling_arch::set_idle_spin_allowed(decision.idle_spin);
+    let next = decision.lanes;
     if next != previous {
         SPECULATIVE_LANES.store(next, Release);
         tracing::info!(target: "stirling::cpu_admission", cpu_percent=percent,
-            logical_cpus=logical, speculative_lanes=next, total_lanes=total,
+            logical_cpus=logical, frame_ms, draws, idle_spin=decision.idle_spin,
+            speculative_lanes=next, total_lanes=total,
             urgent=ready.urgent_len(), "adaptive speculative recording admission");
         WORK.notify_all();
     }

@@ -19482,7 +19482,7 @@ impl Meter {
                     if k>=old_k && u>=old_u {
                         let kernel_ms = (k-old_k) as f64/10_000.0;
                         let user_ms = (u-old_u) as f64/10_000.0;
-                        crate::list::thin::cpu_window(kernel_ms+user_ms, elapsed.as_secs_f64()*1000.0);
+                        crate::list::thin::cpu_window(kernel_ms+user_ms, elapsed.as_secs_f64()*1000.0, ms, draws);
                         tracing::info!(target:"stirling::cpu_budget", compact=send::compact_enabled(),
                             frames=self.frames, draws_per_frame=draws,
                             cpu_ms=kernel_ms+user_ms, cpu_ms_per_frame=(kernel_ms+user_ms)/frames,

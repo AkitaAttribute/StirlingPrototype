@@ -2759,6 +2759,8 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         ("DARNER_SEND_PASS_AWAY", "1"),
         ("DARNER_THIN_COALESCE", "0"),
         ("DARNER_THIN_THREADS", "8"),
+        // Prefer sleeping helpers under high measured CPU pressure. The
+        // renderer may admit the configured short spin only with headroom.
         ("DARNER_HELPER_PRIORITY", "0"),
         ("DARNER_LIST_PRIORITY", "0"),
         ("DARNER_SUBMIT_PRIORITY", "0"),
