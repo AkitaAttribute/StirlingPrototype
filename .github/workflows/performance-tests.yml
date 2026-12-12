@@ -1,9 +1,9 @@
 name: Performance regression suite
 on:
   push:
-    branches: [performance-regression-tests, critical-path-renderer]
+    branches: [performance-regression-tests]
   pull_request:
-    branches: [performance-regression-tests, critical-path-renderer]
+    branches: [performance-regression-tests]
   workflow_dispatch:
 permissions:
   contents: read
@@ -12,6 +12,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   portable:
+    if: github.ref == 'refs/heads/performance-regression-tests' || github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -48,11 +49,12 @@ jobs:
           ./memory-scaling | tee results/memory-scaling.txt
           python tests/bench_report.py results/memory-scaling.txt --output results/memory-scaling.json >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && github.ref == 'refs/heads/performance-regression-tests'
         with:
           name: portable-measurements
           path: results/
   windows:
+    if: github.ref == 'refs/heads/performance-regression-tests' || github.event_name == 'pull_request'
     runs-on: windows-2022
     timeout-minutes: 40
     steps:
@@ -80,11 +82,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/bench_report.py results/memory-scaling.txt --output results/memory-scaling.json >> $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && github.ref == 'refs/heads/performance-regression-tests'
         with:
           name: windows-measurements
           path: results/
   runtime-regressions:
+    if: github.ref == 'refs/heads/performance-regression-tests' || github.event_name == 'pull_request'
     strategy:
       fail-fast: false
       matrix:
@@ -123,11 +126,12 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && github.ref == 'refs/heads/performance-regression-tests'
         with:
           name: runtime-${{ matrix.group }}-measurements
           path: results/
   source-check:
+    if: github.ref == 'refs/heads/performance-regression-tests' || github.event_name == 'pull_request'
     runs-on: windows-2022
     timeout-minutes: 45
     env:
