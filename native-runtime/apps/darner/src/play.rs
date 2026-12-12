@@ -2776,6 +2776,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         ("DARNER_ASK_CPU", "0"),
         ("DARNER_ASK_FAST", "0"),
         ("DARNER_SUBMIT_PIPE", "1"),
+        ("DARNER_ASK_LINE", "1"),
         ("DARNER_REFRESH_WITHIN", "1"),
         ("DARNER_REFRESH_FRONT", "0"),
         ("DARNER_SYNC_IN_PLACE", "0"),

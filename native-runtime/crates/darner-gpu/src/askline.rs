@@ -51,15 +51,15 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Condvar, Mutex};
 
 /// `DARNER_ASK_LINE=1`: ask ahead for the submissions in the line. Not with
-/// `DARNER_SUBMIT_PIPE` or `DARNER_ASK_FIRST`, which move the same asking
+/// `DARNER_ASK_FIRST`, which moves the same asking
 /// elsewhere.
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let asked = std::env::var_os("DARNER_ASK_LINE").is_some_and(|v| v == "1");
-        let on = asked && !crate::host::watch_pipe::on() && !crate::watch::first() && crate::watch::once();
+        let on = asked && !crate::watch::first() && crate::watch::once();
         if asked {
-            tracing::info!(on, "write-watch askings made ahead for the submissions in the line (DARNER_ASK_LINE=1; not with DARNER_SUBMIT_PIPE or DARNER_ASK_FIRST)");
+            tracing::info!(on, "write-watch askings made ahead for the submissions in the line (DARNER_ASK_LINE=1; not with DARNER_ASK_FIRST)");
         }
         on
     })
@@ -169,17 +169,28 @@ pub(crate) fn pages_of(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
 pub(crate) fn covered_now(
     since: impl Fn(u64) -> Option<Vec<(usize, usize)>>,
 ) -> Option<(Vec<(usize, usize)>, Vec<(usize, usize)>)> {
+    covered_answers(&prepared_now(), since)
+}
+
+pub(crate) fn prepared_now() -> Vec<Answer> {
     let serving = SERVING.with(std::cell::Cell::get);
     if serving == 0 || FRESH.with(std::cell::Cell::get) {
-        return None;
+        return Vec::new();
     }
     let number = serving - 1;
-    let answers: Vec<Answer> = {
+    {
         let mut kept = ANSWERS.lock().unwrap_or_else(|e| e.into_inner());
         // (Those of submissions already prepared go.)
         kept.retain(|a| a.numbers.iter().any(|&n| n >= number));
         kept.iter().filter(|a| a.numbers.contains(&number)).cloned().collect()
-    };
+    }
+}
+    
+/// Transfer immutable coverage, not thread-local serving state, to the collector.
+pub(crate) fn covered_answers(
+    answers: &[Answer],
+    since: impl Fn(u64) -> Option<Vec<(usize, usize)>>,
+) -> Option<(Vec<(usize, usize)>, Vec<(usize, usize)>)> {
     if answers.is_empty() {
         return None;
     }
@@ -189,7 +200,7 @@ pub(crate) fn covered_now(
             STATS[UNTOLD].fetch_add(1, Relaxed);
             continue;
         };
-        covered.extend(answer.pages);
+        covered.extend_from_slice(&answer.pages);
         rewritten.extend(pages_of(&written));
     }
     if covered.is_empty() {
@@ -263,7 +274,7 @@ fn ask_waiting() {
         return;
     }
     let began = std::time::Instant::now();
-    let Some((pages, epoch)) = crate::watch::pre_ask(&ranges) else {
+    let Some((pages, epoch)) = crate::host::watch_pipe::pre_ask(&ranges) else {
         return;
     };
     STATS[HELPER_NS].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
@@ -557,4 +568,18 @@ mod tests {
         assert!(ANSWERS.lock().unwrap().is_empty());
         serving(None);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn prepared_answers_preserve_only_proven_coverage() {
+    let answers = [Answer { numbers: vec![4], pages: vec![(1, 3)], epoch: 10 },
+                   Answer { numbers: vec![4], pages: vec![(4, 6)], epoch: 9 }];
+    let (covered, rewritten) = covered_answers(&answers, |epoch| {
+        (epoch == 10).then(|| vec![(2 * 65536, 3 * 65536)])
+    }).unwrap();
+    assert_eq!(covered, vec![(1, 3)]);
+    assert_eq!(rewritten, vec![(2, 3)]);
+    assert_eq!(split_covered(&[(1,2),(2,3),(4,5)], &covered, &rewritten),
+               (vec![(2,3),(4,5)], vec![(1,2)]));
 }

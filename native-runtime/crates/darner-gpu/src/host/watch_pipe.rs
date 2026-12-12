@@ -337,6 +337,7 @@ impl Drop for WatchTicket {
 
 struct SubmitAskItem {
     ranges: Vec<(usize, usize)>,
+    prepared: Vec<crate::askline::Answer>,
     epoch: u64,
     settle_gen: u64,
     done: Arc<Completion>,
@@ -473,7 +474,7 @@ impl WatchPipe {
                             0
                         };
                         let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            crate::watch::ask_once_direct(&first_item.ranges);
+                            crate::watch::ask_once_prepared_direct(&first_item.ranges, &first_item.prepared);
                         }))
                         .is_ok();
                         if !ok {
@@ -560,13 +561,14 @@ impl WatchPipe {
         }
         let epoch = if epoch_enabled { alloc_watch_epoch() } else { 0 };
         let settle_gen = current_settle_gen();
+        let prepared = crate::askline::prepared_now();
         if is_collector_thread() {
             let hi_ep = if epoch != 0 {
                 crate::watch::current_write_epoch()
             } else {
                 0
             };
-            crate::watch::ask_once_direct(&covered_ranges);
+            crate::watch::ask_once_prepared_direct(&covered_ranges, &prepared);
             return WatchTicket {
                 done: None,
                 covered_ranges,
@@ -584,6 +586,7 @@ impl WatchPipe {
             let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
             guard.high.push_back(PipeWork::SubmitAsk(SubmitAskItem {
                 ranges: covered_ranges.clone(),
+                prepared,
                 epoch,
                 settle_gen,
                 done: Arc::clone(&done),
@@ -1350,4 +1353,10 @@ mod tests {
             VirtualFree(buf_at as *mut _, 0, MEM_RELEASE);
         }
     }
+}
+
+/// Precollect for queued submissions without replacing the active asking.
+pub(crate) fn pre_ask(ranges: &[(usize, usize)]) -> Option<(Vec<(usize, usize)>, u64)> {
+    if on() { WatchPipe::global().run(|| crate::watch::pre_ask(ranges)) }
+    else { crate::watch::pre_ask(ranges) }
 }

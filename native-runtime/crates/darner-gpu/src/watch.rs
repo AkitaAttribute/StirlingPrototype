@@ -1751,12 +1751,16 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
 /// Direct single-source execution of [`ask_once`] called by `watch_pipe` (or
 /// inline when `DARNER_SUBMIT_PIPE` is off).
 pub(crate) fn ask_once_direct(ranges: &[(usize, usize)]) {
+    ask_once_prepared_direct(ranges, &crate::askline::prepared_now());
+}
+
+pub(crate) fn ask_once_prepared_direct(ranges: &[(usize, usize)], prepared: &[crate::askline::Answer]) {
     if !once() {
         return;
     }
     let _metered = crate::askline::Metered::new(1);
     let began = std::time::Instant::now();
-    ask_once_body(ranges);
+    ask_once_body(ranges, prepared);
     use crate::askline::{ONCE_CALLS, ONCE_NS, STATS};
     STATS[ONCE_CALLS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     STATS[ONCE_NS].fetch_add(began.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1815,7 +1819,7 @@ fn ask_pieces(
     }
 }
 
-fn ask_once_body(ranges: &[(usize, usize)]) {
+fn ask_once_body(ranges: &[(usize, usize)], prepared: &[crate::askline::Answer]) {
     use std::sync::atomic::Ordering::Relaxed;
     ask_once_end();
     let mut pieces = once_pieces(ranges);
@@ -1828,7 +1832,7 @@ fn ask_once_body(ranges: &[(usize, usize)]) {
     if crate::askline::on() {
         if crate::askline::fresh_now() {
             crate::askline::STATS[crate::askline::FRESH_ASKS].fetch_add(1, Relaxed);
-        } else if let Some((covered, rewritten)) = crate::askline::covered_now(writes_since_epoch) {
+        } else if let Some((covered, rewritten)) = crate::askline::covered_answers(prepared, writes_since_epoch) {
             let (ask, held) = crate::askline::split_covered(&pieces, &covered, &rewritten);
             let reasked = crate::askline::inside_count(&ask, &covered);
             crate::askline::STATS[crate::askline::HELD].fetch_add(held.len() as u64, Relaxed);
@@ -3865,9 +3869,8 @@ pub(crate) fn certificate_visible(start: usize, end: usize) -> bool {
     if start >= end { return false; }
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     crate::heap_hooks::tell_watch();
-    if owned(first, last) { return true; }
-    PROTECTED.all(first, last) && !unsettled(first, last) &&
-        published_after_tell(start, end)
+    (PROTECTED.all(first, last) && !unsettled(first, last) &&
+        published_after_tell(start, end)) || owned(first, last)
 }
 
 fn published_after_tell(start: usize, end: usize) -> bool {
