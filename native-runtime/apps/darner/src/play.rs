@@ -2795,7 +2795,9 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         ("DARNER_UPLOAD_POOL_MB", "1536"),
         ("DARNER_CARD_BUFFERS_MIN_KB", "64"),
         ("DARNER_CARD_BUFFERS_MB", "8192"),
-        ("DARNER_CARD_WINDOWS_MB", "6144"),
+        // Choose the window placement cap using the live DXGI budget, not
+        // a fixed 6 GiB ceiling on 24 GiB and larger adapters.
+        ("DARNER_CARD_WINDOWS_MB", "auto"),
         ("DARNER_CARD_WINDOWS_PERCENT", "88"),
         ("DARNER_CARD_ALL", "0"),
         ("DARNER_NO_MIRROR", "0"),
