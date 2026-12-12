@@ -160,6 +160,7 @@ pub(crate) fn own(start: usize, len: usize) -> bool {
     if !owned_on() || len == 0 || !start.is_multiple_of(PAGE) || !len.is_multiple_of(PAGE) {
         return false;
     }
+    crate::stirling_renderer::certificates::invalidate_range(start, len);
     let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
     owned.push((start / PAGE, (start + len) / PAGE));
     true
@@ -167,6 +168,7 @@ pub(crate) fn own(start: usize, len: usize) -> bool {
 
 /// [`own`] undone: the memory is given back.
 pub(crate) fn disown(start: usize) {
+    crate::stirling_renderer::certificates::invalidate_all();
     let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
     owned.retain(|r| r.0 != start / PAGE);
 }
@@ -320,6 +322,10 @@ pub(crate) fn epochs_on() -> bool {
 /// closed to `None`).
 #[inline]
 pub(crate) fn begin_write_epoch() -> u64 {
+    crate::stirling_renderer::certificates::invalidate_all();
+    next_write_epoch()
+}
+fn next_write_epoch() -> u64 {
     WRITING_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
 }
 
@@ -328,8 +334,12 @@ pub(crate) fn begin_write_epoch() -> u64 {
 /// can re-ask only intersecting intervals.
 pub(crate) fn record_write_epoch(at: usize, len: usize) -> u64 {
     let aliases = if len > 0 { elsewhere(at, len) } else { Vec::new() };
+    crate::stirling_renderer::certificates::invalidate_range(at, len);
+    for (_, others) in &aliases {
+        for &other in others { crate::stirling_renderer::certificates::invalidate_range(other, BLOCK); }
+    }
     let mut log = WRITE_LOG.lock().unwrap_or_else(|e| e.into_inner());
-    let ep = begin_write_epoch();
+    let ep = next_write_epoch();
     if ep != log.last_ep + 1 {
         log.min_lost_ep = log.min_lost_ep.max(ep - 1);
     }
@@ -358,8 +368,12 @@ pub(crate) fn record_write_epoch_spans(spans: &[(usize, usize)]) -> u64 {
         return current_write_epoch();
     }
     let aliases = elsewhere_in(spans.iter().copied());
+    for &(at, len) in spans { crate::stirling_renderer::certificates::invalidate_range(at, len); }
+    for (_, others) in &aliases {
+        for &other in others { crate::stirling_renderer::certificates::invalidate_range(other, BLOCK); }
+    }
     let mut log = WRITE_LOG.lock().unwrap_or_else(|e| e.into_inner());
-    let ep = begin_write_epoch();
+    let ep = next_write_epoch();
     if ep != log.last_ep + 1 {
         log.min_lost_ep = log.min_lost_ep.max(ep - 1);
     }
@@ -2882,6 +2896,11 @@ impl Bits {
 /// (`Guards::held`): nothing can be there before the runtime maps it, and
 /// it tells of that ([`title_memory_remapped`]) before the title is.
 static PUBLISHED: Bits = Bits::new();
+#[inline]
+fn invalidate_published(block: usize) {
+    PUBLISHED.clear(block);
+    crate::stirling_renderer::certificates::invalidate_page(block);
+}
 
 /// Lock-free mirrors of `Guards::clean` and `Guards::held` updated under the
 /// guards' lock whenever those sets change, enabling lock-free `publish_range`.
@@ -3255,12 +3274,12 @@ fn open_unlocked(block: usize) -> bool {
         BESIDE.set(next);
     }
     for &other in &others {
-        PUBLISHED.clear(other);
+        invalidate_published(other);
     }
-    PUBLISHED.clear(block);
+    invalidate_published(block);
     put_count(block).store(0, Relaxed);
     for next in block + 1..=block + widened {
-        PUBLISHED.clear(next);
+        invalidate_published(next);
         put_count(next).store(0, Relaxed);
     }
     let at = std::time::Instant::now();
@@ -3390,12 +3409,12 @@ fn settle(g: &mut Guards) {
         }
         for &other in &others {
             g.clean.remove(other);
-            PUBLISHED.clear(other);
+            invalidate_published(other);
         }
         if g.protected.remove(block) {
             g.clean.remove(block);
             g.soft.remove(block);
-            PUBLISHED.clear(block);
+            invalidate_published(block);
             PROTECTED.clear(block);
         }
         g.opened_at(block, at, hot);
@@ -3469,7 +3488,7 @@ pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> 
         BESIDE.set(view / BLOCK);
     }
     for view in shown.iter().filter(|&&view| view != 0) {
-        PUBLISHED.clear(view / BLOCK);
+        invalidate_published(view / BLOCK);
     }
     Beside::Done
 }
@@ -3498,7 +3517,7 @@ pub(crate) fn written_beside(at: usize) {
         BESIDE.set(view / BLOCK);
     }
     for view in views {
-        PUBLISHED.clear(view / BLOCK);
+        invalidate_published(view / BLOCK);
     }
 }
 
@@ -3562,7 +3581,7 @@ fn publish_range(first: usize, last: usize) {
                         || unsettled(page, page + 1)
                         || !(CLEAN_BITS.any(page, page + 1) || HELD_BITS.any(page, page + 1))
                     {
-                        PUBLISHED.clear(page);
+                        invalidate_published(page);
                     }
                 }
             }
@@ -3578,7 +3597,7 @@ fn publish_range(first: usize, last: usize) {
             if !unsettled(page, page + 1) {
                 PUBLISHED.set(page);
                 if BESIDE.any(page, page + 1) || unsettled(page, page + 1) {
-                    PUBLISHED.clear(page);
+                    invalidate_published(page);
                 }
             }
         }
@@ -3780,7 +3799,7 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     let blocks: Vec<usize> = g.held.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
     for block in blocks {
         g.held.remove(block);
-        PUBLISHED.clear(block);
+        invalidate_published(block);
     }
 }
 
@@ -3810,7 +3829,7 @@ pub(crate) fn look_at_holes() {
             // already, and forgotten.)
             let mut g = guards();
             if g.held.remove(block) {
-                PUBLISHED.clear(block);
+                invalidate_published(block);
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
                     tracing::warn!(
@@ -3838,6 +3857,19 @@ fn published(start: usize, end: usize) -> bool {
 }
 
 #[inline]
+/// Eligibility is not inferred from a past kernel asking. The page is
+/// either explicitly owned by a producer that reports every write, or the
+/// existing guard authority still protects it. The current visibility check
+/// also drains heap writes through aliases and rejects an in-progress fault.
+pub(crate) fn certificate_visible(start: usize, end: usize) -> bool {
+    if start >= end { return false; }
+    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    crate::heap_hooks::tell_watch();
+    if owned(first, last) { return true; }
+    PROTECTED.all(first, last) && !unsettled(first, last) &&
+        published_after_tell(start, end)
+}
+
 fn published_after_tell(start: usize, end: usize) -> bool {
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     // (In this order: who puts something in beside a guard sets the one bit,
@@ -3940,7 +3972,7 @@ impl Blocks {
             if let Some(m) = self.mirror {
                 m.clear(block);
                 if !(CLEAN_BITS.any(block, block + 1) || HELD_BITS.any(block, block + 1)) {
-                    PUBLISHED.clear(block);
+                    invalidate_published(block);
                 }
             }
             true
@@ -5248,7 +5280,7 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
                 if one {
                     // Before the first can be written.
                     g.clean.remove(other);
-                    PUBLISHED.clear(other);
+                    invalidate_published(other);
                     continue;
                 }
                 g.unalias(other);
@@ -5276,7 +5308,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
         crate::heap_hooks::guard_opened(block*BLOCK,BLOCK);
         g.protected.remove(block);
         g.clean.remove(block);
-        PUBLISHED.clear(block);
+        invalidate_published(block);
         if g.soft.remove(block) {
             // Guarded in the books alone (`SoftViews`): no host protection to
             // restore, and calling `VirtualProtect` on a placeholder fails.
@@ -5365,7 +5397,7 @@ pub fn stream_written(at: usize, len: usize, all_views: bool) {
         for block in at / BLOCK..end.div_ceil(BLOCK) {
             if light {
                 BESIDE.set(block);
-                PUBLISHED.clear(block);
+                invalidate_published(block);
             }
             // Physical destinations already report each view separately.
             if all_views {
@@ -5378,7 +5410,7 @@ pub fn stream_written(at: usize, len: usize, all_views: bool) {
                 if other != page {
                     if light {
                         BESIDE.set(other / BLOCK);
-                        PUBLISHED.clear(other / BLOCK);
+                        invalidate_published(other / BLOCK);
                     }
                     // A placed SRV can name this view of the written bytes. Do not
                     // invalidate an unrelated texture sharing the rest of its page.
@@ -5420,7 +5452,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
             for block in absent {
                 g.absent.remove(block);
                 if g.held.remove(block) {
-                    PUBLISHED.clear(block);
+                    invalidate_published(block);
                 }
             }
             g.kernel.push((first, last));
@@ -5585,7 +5617,7 @@ pub fn title_memory_splitting(at: usize, len: usize) {
     // all of them told as written before the first is writable.)
     for &other in &others {
         g.clean.remove(other / BLOCK);
-        PUBLISHED.clear(other / BLOCK);
+        invalidate_published(other / BLOCK);
     }
     open(&mut g, at, at.saturating_add(len));
     for other in others {
@@ -6024,7 +6056,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
         g.protected.remove(block);
         g.clean.remove(block);
         g.soft.remove(block);
-        PUBLISHED.clear(block);
+        invalidate_published(block);
         PROTECTED.clear(block);
     }
 }
@@ -6096,7 +6128,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
     for block in absent {
         g.absent.remove(block);
         if g.held.remove(block) {
-            PUBLISHED.clear(block);
+            invalidate_published(block);
         }
     }
     let foreign: Vec<usize> = g.foreign.range(first..end).copied().collect();
@@ -6177,7 +6209,7 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static,
     for block in absent {
         g.absent.remove(block);
         if g.held.remove(block) {
-            PUBLISHED.clear(block);
+            invalidate_published(block);
         }
     }
     let foreign: Vec<usize> = g.foreign.range(range.clone()).copied().collect();
@@ -8700,8 +8732,8 @@ mod tests {
         TOLD.set(block(one));
         BESIDE.set(block(one));
         BESIDE.set(block(two));
-        PUBLISHED.clear(block(one));
-        PUBLISHED.clear(block(two));
+        invalidate_published(block(one));
+        invalidate_published(block(two));
         {
             let mut opened = OPENED.lock().unwrap();
             opened.push(Opened { block: block(two), at: std::time::Instant::now(), others: vec![block(one)], hot: None, took: false });
@@ -8755,7 +8787,7 @@ mod tests {
         assert!(!OPENING.swap_on(block(two)));
         for view in [one, two] {
             BESIDE.set(block(view));
-            PUBLISHED.clear(block(view));
+            invalidate_published(block(view));
         }
         TOLD.set(block(one));
         for _ in 0..2 {

@@ -60,6 +60,7 @@ GPU = [
     "critical_path_classification_grain_preserves_exact_ranges",
     "cpu_feedback_preserves_urgent_progress_and_hysteresis",
     "frame_feedback_removes_speculation_not_urgent_capacity",
+    "producer_events_invalidate_only_overlapping_live_certificates",
     "reusable_dirty_masks_preserve_all_requests_on_epoch_change",
     "concurrent_submit_asks_coalesce_without_losing_dirty_pages",
     "concurrent_submit_and_heap_tracked_serialize_without_deadlock_or_missed_pages",

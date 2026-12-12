@@ -16138,6 +16138,11 @@ fn submit_split_line(frames: f64) {
         filter_ms_per_frame=filter[3]/1e6,
         prelock_plan_ms_per_frame=PRELOCK_PLAN_NS.swap(0,Ordering::Relaxed) as f64/frames/1e6,
         "in-place epoch-validated refresh classifier");
+    let [hits, checks, unknown] = crate::stirling_renderer::certificates::stats();
+    tracing::info!(target:"stirling::memory_certificates",
+        hits_per_frame=hits as f64/frames, full_checks_per_frame=checks as f64/frames,
+        unknown_invalidations_per_frame=unknown as f64/frames,
+        "producer-invalidated resource certificates");
     scoped_line(frames);
     watch_pipe::log_line(frames);
 }
