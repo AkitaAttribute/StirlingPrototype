@@ -303,3 +303,177 @@ pub(crate) fn alias_write_span(at:usize,len:usize,block:usize,other:usize,size:u
     assert_eq!(alias_write_span(b,0,b,5*b,b),None);
     assert_eq!(alias_write_span(b+11,8,b,usize::MAX-4,b),None);
 }
+
+/// Persistent resource certificates. The dirty producer invalidates only
+/// subscribers of a written page; a guarded clean resource need not walk
+/// its copied-page epochs again on each submission. Certificates never
+/// cover untracked, open, or otherwise unverifiable memory.
+pub(crate) mod certificates {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    const SHARDS: usize = 64;
+    pub(crate) const MAX_PAGES: usize = 16;
+    pub(crate) const PAGE: usize = 65536;
+    type Token = AtomicU64;
+    type Subscribers = HashMap<usize, Vec<Weak<Token>>>;
+    struct Index {
+        shards: [Mutex<Subscribers>; SHARDS],
+        unknown: AtomicU64,
+    }
+    impl Index {
+        fn new() -> Self {
+            Self { shards: std::array::from_fn(|_| Mutex::new(HashMap::new())), unknown: AtomicU64::new(1) }
+        }
+        fn page(&self, page: usize) -> std::sync::MutexGuard<'_, Subscribers> {
+            self.shards[page % SHARDS].lock().unwrap_or_else(|e| e.into_inner())
+        }
+        fn invalidate(&self, page: usize) {
+            let mut shard = self.page(page);
+            if let Some(subs) = shard.get_mut(&page) {
+                subs.retain(|weak| {
+                    if let Some(token) = weak.upgrade() {
+                        token.fetch_add(1, Ordering::Release);
+                        true
+                    } else { false }
+                });
+                if subs.is_empty() { shard.remove(&page); }
+            }
+        }
+    }
+    static INDEX: OnceLock<Index> = OnceLock::new();
+    fn index() -> &'static Index { INDEX.get_or_init(Index::new) }
+    static HITS: AtomicU64 = AtomicU64::new(0);
+    static CHECKS: AtomicU64 = AtomicU64::new(0);
+    static INVALIDATIONS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) fn stats() -> [u64; 3] {
+        [&HITS, &CHECKS, &INVALIDATIONS].map(|n| n.swap(0, Ordering::Relaxed))
+    }
+    pub(crate) fn hit() { HITS.fetch_add(1, Ordering::Relaxed); }
+    pub(crate) fn check() { CHECKS.fetch_add(1, Ordering::Relaxed); }
+    pub(crate) fn invalidate_page(page: usize) {
+        if let Some(i) = INDEX.get() { i.invalidate(page); }
+    }
+    pub(crate) fn invalidate_range(at: usize, len: usize) {
+        let Some(i) = INDEX.get() else { return; };
+        let Some(end) = at.checked_add(len) else { invalidate_all(); return; };
+        if at == end { return; }
+        let (first, last) = (at / PAGE, end.div_ceil(PAGE));
+        if last - first > 4096 { invalidate_all(); return; }
+        for page in first..last { i.invalidate(page); }
+    }
+    pub(crate) fn invalidate_all() {
+        if let Some(i) = INDEX.get() {
+            i.unknown.fetch_add(1, Ordering::Release);
+            INVALIDATIONS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct Version { local: u64, unknown: u64 }
+    pub(crate) struct Certificate {
+        token: Arc<Token>,
+        first: usize,
+        last: usize,
+        serial: Mutex<()>,
+        seq: AtomicU64,
+        local: AtomicU64,
+        unknown: AtomicU64,
+        mapping: AtomicU64,
+        from: AtomicUsize,
+        to: AtomicUsize,
+    }
+    impl Certificate {
+        pub(crate) fn eligible(start: usize, end: usize) -> bool {
+            end > start && end.div_ceil(PAGE) - start / PAGE <= MAX_PAGES
+        }
+        pub(crate) fn new(start: usize, end: usize) -> Self {
+            assert!(Self::eligible(start, end));
+            let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+            let token = Arc::new(AtomicU64::new(1));
+            let i = index();
+            for page in first..last {
+                i.page(page).entry(page).or_default().push(Arc::downgrade(&token));
+            }
+            Self { token, first, last, serial: Mutex::new(()), seq: AtomicU64::new(0),
+                local: AtomicU64::new(0), unknown: AtomicU64::new(0), mapping: AtomicU64::new(0),
+                from: AtomicUsize::new(0), to: AtomicUsize::new(0) }
+        }
+        pub(crate) fn version(&self) -> Version {
+            Version { local: self.token.load(Ordering::Acquire), unknown: index().unknown.load(Ordering::Acquire) }
+        }
+        pub(crate) fn invalidate(&self) {
+            self.token.fetch_add(1, Ordering::Release);
+        }
+        /// A hit reads only the resource certificate and its producer-owned
+        /// invalidation token. Mapping changes and unknown writes fail closed.
+        pub(crate) fn current(&self, from: usize, to: usize, mapping: u64) -> bool {
+            let seq = self.seq.load(Ordering::Acquire);
+            if seq == 0 || seq & 1 != 0 || mapping & 1 != 0 { return false; }
+            let version = Version { local: self.local.load(Ordering::Relaxed), unknown: self.unknown.load(Ordering::Relaxed) };
+            let valid = self.from.load(Ordering::Relaxed) <= from &&
+                to <= self.to.load(Ordering::Relaxed) && from < to &&
+                self.mapping.load(Ordering::Relaxed) == mapping;
+            std::sync::atomic::fence(Ordering::Acquire);
+            valid && self.seq.load(Ordering::Relaxed) == seq && version == self.version()
+        }
+        /// Record only a proof obtained after registration and before any
+        /// intervening producer event. A racing publication can only lose a
+        /// hit, never make a stale proof current.
+        pub(crate) fn publish(&self, from: usize, to: usize, mapping: u64, version: Version) {
+            if from >= to || from / PAGE < self.first || to.div_ceil(PAGE) > self.last ||
+                mapping & 1 != 0 || version != self.version() { return; }
+            let _one = self.serial.lock().unwrap_or_else(|e| e.into_inner());
+            if version != self.version() { return; }
+            self.seq.fetch_add(1, Ordering::AcqRel);
+            self.from.store(from, Ordering::Relaxed);
+            self.to.store(to, Ordering::Relaxed);
+            self.mapping.store(mapping, Ordering::Relaxed);
+            self.local.store(version.local, Ordering::Relaxed);
+            self.unknown.store(version.unknown, Ordering::Relaxed);
+            self.seq.fetch_add(1, Ordering::Release);
+        }
+    }
+    impl Drop for Certificate {
+        fn drop(&mut self) {
+            let weak = Arc::downgrade(&self.token);
+            for page in self.first..self.last {
+                let mut shard = index().page(page);
+                if let Some(subs) = shard.get_mut(&page) {
+                    subs.retain(|s| !s.ptr_eq(&weak));
+                    if subs.is_empty() { shard.remove(&page); }
+                }
+            }
+        }
+    }
+    #[cfg(test)]
+    #[test]
+    fn producer_events_invalidate_only_overlapping_live_certificates() {
+        let base = 0x5432_0000usize;
+        let a = Certificate::new(base, base+PAGE);
+        let b = Certificate::new(base+PAGE, base+2*PAGE);
+        let alias = Certificate::new(base+PAGE/2, base+PAGE+8);
+        let va = a.version();
+        a.publish(base, base+PAGE, 2, va);
+        b.publish(base+PAGE, base+2*PAGE, 2, b.version());
+        alias.publish(base+PAGE/2, base+PAGE+8, 2, alias.version());
+        assert!(a.current(base+8, base+64, 2));
+        assert!(alias.current(base+PAGE/2, base+PAGE+8, 2));
+        assert!(!a.current(base, base+PAGE, 4));
+        invalidate_range(base+7, 1);
+        assert!(!a.current(base, base+PAGE, 2));
+        assert!(!alias.current(base+PAGE/2, base+PAGE+8, 2));
+        assert!(b.current(base+PAGE, base+2*PAGE, 2));
+        a.publish(base, base+PAGE, 2, va);
+        assert!(!a.current(base, base+PAGE, 2));
+        a.publish(base, base+PAGE, 2, a.version());
+        assert!(a.current(base, base+PAGE, 2));
+        a.invalidate();
+        assert!(!a.current(base, base+PAGE, 2));
+        invalidate_all();
+        assert!(!b.current(base+PAGE, base+2*PAGE, 2));
+        drop(a);
+        let replacement = Certificate::new(base, base+PAGE);
+        assert!(!replacement.current(base, base+PAGE, 2));
+        assert!(!Certificate::eligible(base, base+(MAX_PAGES+1)*PAGE));
+    }
+}

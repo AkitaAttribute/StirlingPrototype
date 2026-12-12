@@ -36,6 +36,7 @@
 //! Everything here is behind the switch: off, `on()` is one cached `String`
 //! test, `has_any()` is one relaxed load and no handler is installed.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 
@@ -269,7 +270,7 @@ struct Entry {
     /// `block_lock`, before any other thread can see a fault).
     aliases: Mutex<Vec<(usize, u32)>>,
     /// The fence value of the submission that last wrote it through this copy.
-    fence: Mutex<Arc<FenceSlot>>,
+    fence: Mutex<OwnershipVersion>,
     /// The frame a submission last wrote it through this copy.
     last_frame: AtomicU64,
     /// Serializes the threads faulting on this block: one readback, not one
@@ -280,18 +281,44 @@ struct Entry {
     gone: AtomicBool,
 }
 
-/// Every block owned right now, under every view's block number, each row
-/// pointing at the same [`Entry`]. A `Vec` and not a `HashMap`: the table is
-/// empty or holds a few dozen blocks, and it is walked in the fault handler.
-static ENTRIES: Mutex<Vec<(usize, Arc<Entry>)>> = Mutex::new(Vec::new());
+/// Ownership is independently versioned for each physical block. An abandoned
+/// replacement must not lose the earlier committed GPU version.
+struct OwnershipVersion {
+    current: Arc<FenceSlot>,
+    previous: Option<u64>,
+}
 
-fn entries() -> MutexGuard<'static, Vec<(usize, Arc<Entry>)>> {
+impl OwnershipVersion {
+    fn new(current: Arc<FenceSlot>) -> Self {
+        Self { current, previous: None }
+    }
+
+    fn submitted(&self) -> Option<u64> {
+        wait_submitted(&self.current).or(self.previous)
+    }
+
+    fn replace(&mut self, next: Arc<FenceSlot>) -> bool {
+        if Arc::ptr_eq(&self.current, &next) { return true; }
+        // No wait while admitting a new submission: the old version must
+        // already have a published fence or have been abandoned.
+        let value = *self.current.0.lock().unwrap_or_else(|e| e.into_inner());
+        if value == 0 { return false; }
+        if value != u64::MAX { self.previous = Some(value); }
+        self.current = next;
+        true
+    }
+}
+
+/// Indexed by every alias's block, with a common owner for each physical block.
+static ENTRIES: Mutex<BTreeMap<usize, Arc<Entry>>> = Mutex::new(BTreeMap::new());
+
+fn entries() -> MutexGuard<'static, BTreeMap<usize, Arc<Entry>>> {
     ENTRIES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn entry_of(block: usize) -> Option<Arc<Entry>> {
     let map = entries();
-    map.iter().find(|(b, _)| *b == block).map(|(_, e)| e.clone())
+    map.get(&block).cloned()
 }
 
 /// Whether any block of `[first, last)` is owned by the card.
@@ -315,7 +342,7 @@ pub(crate) fn all_owned_by(shadow_id: u64, from: usize, to: usize) -> bool {
         return false;
     }
     let map = entries();
-    (first..last).all(|b| map.iter().any(|(k, e)| *k == b && e.shadow_id == shadow_id))
+    (first..last).all(|b| map.get(&b).is_some_and(|e| e.shadow_id == shadow_id))
 }
 
 /// The parts of `[from, to)` that are NOT owned by `shadow_id`'s copy, or
@@ -328,11 +355,8 @@ pub(crate) fn free_gaps(shadow_id: u64, from: usize, to: usize) -> Option<Vec<(u
     let mut gaps = Vec::new();
     let mut at = from;
     let mut any = false;
-    for block in from / BLOCK..to.div_ceil(BLOCK) {
-        if !OWNED_BITS.contains(block) {
-            continue;
-        }
-        if !map.iter().any(|(k, e)| *k == block && e.shadow_id == shadow_id) {
+    for (&block, owner) in map.range(from / BLOCK..to.div_ceil(BLOCK)) {
+        if owner.shadow_id != shadow_id {
             continue;
         }
         any = true;
@@ -504,20 +528,20 @@ unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
 /// faulting thread may be any of the title's.
 fn wait_host(value: u64) {
     let Some(fence) = HOST_FENCE.get() else {
-        return;
+        crate::host::fail(format_args!("GPU-owned resource has no completion fence"));
     };
     // SAFETY: our fence and a fresh event, given back after the wait.
     unsafe {
-        if fence.GetCompletedValue() >= value {
-            return;
-        }
-        let Ok(event) = CreateEventW(None, false, false, None) else {
-            return;
-        };
-        if fence.SetEventOnCompletion(value, event).is_ok() {
-            let _ = WaitForSingleObject(event, INFINITE);
-        }
+        let done = fence.GetCompletedValue();
+        if done != u64::MAX && done >= value { return; }
+        if done == u64::MAX { crate::host::fail(format_args!("device removed during owned-resource wait")); }
+        let event = CreateEventW(None, false, false, None).unwrap_or_else(|e| crate::host::fail(format_args!("owned-resource event: {e}")));
+        let result = fence.SetEventOnCompletion(value, event);
+        let status = if result.is_ok() { Some(WaitForSingleObject(event, INFINITE)) } else { None };
         let _ = CloseHandle(event);
+        if status != Some(windows::Win32::Foundation::WAIT_OBJECT_0) || fence.GetCompletedValue() == u64::MAX || fence.GetCompletedValue() < value {
+            crate::host::fail(format_args!("GPU-owned resource fence {value} did not complete"));
+        }
     }
 }
 
@@ -570,9 +594,7 @@ fn read_back(entry: &Entry, at: usize, was_write: bool, aliases: &[(usize, u32)]
         lazy_back::brought();
         true
     };
-    if !copied {
-        unreserve(aliases);
-    }
+    // A failed transfer is fatal to the owner; never expose stale title bytes.
     copied
 }
 
@@ -593,10 +615,10 @@ fn materialize_block(block: usize, demote: bool, was_write: bool) -> bool {
     let began = std::time::Instant::now();
     let at = entry.canonical * BLOCK;
     let aliases = entry.aliases.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let fence = entry.fence.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let fence = entry.fence.lock().unwrap_or_else(|e| e.into_inner()).submitted();
     // The card's bytes, once it has them.
     let mut copied = false;
-    if let Some(signal) = wait_submitted(&fence) {
+    if let Some(signal) = fence {
         let value = signal;
         if value > 0 {
             wait_host(value);
@@ -608,9 +630,8 @@ fn materialize_block(block: usize, demote: bool, was_write: bool) -> bool {
     }
     // (`read_back` put the bytes in; a page it could not copy keeps what it
     // had, and is said once below.)
-    if !copied && !engine_ready() {
-        static SAID: Once = Once::new();
-        SAID.call_once(|| tracing::warn!("GPU_OWNED: a block came back without a COPY queue; its bytes stay as they were"));
+    if fence.is_some() && !copied {
+        crate::host::fail(format_args!("GPU-owned block {at:#x}: readback of committed resource version failed"));
     }
     if demote && lazy_back::on() {
         // Eager for a while after any touch, then lazy again.
@@ -671,8 +692,8 @@ pub(crate) fn ensure_for_shadow(shadow_id: u64, from: usize, to: usize) {
 
 /// Retirement is serialized with admission. Never clear a bit by address
 /// after unlocking the directory: that address may now have a different owner.
-fn retire_entry_locked(map: &mut Vec<(usize, Arc<Entry>)>, entry: &Arc<Entry>, clear_demoted: bool) {
-    map.retain(|(block, owner)| {
+fn retire_entry_locked(map: &mut BTreeMap<usize, Arc<Entry>>, entry: &Arc<Entry>, clear_demoted: bool) {
+    map.retain(|block, owner| {
         if !Arc::ptr_eq(owner, entry) { return true; }
         OWNED_BITS.clear(*block);
         if clear_demoted { DEMOTED_BITS.clear(*block); }
@@ -700,7 +721,7 @@ pub(crate) fn drop_range(at: usize, len: usize) {
     // are cleared before releasing the directory lock, not after another
     // owner may have published the same address.
     let mut map = entries();
-    while let Some(entry) = map.iter().find(|(block, _)| (first..last).contains(block)).map(|(_, e)| e.clone()) {
+    while let Some(entry) = map.range(first..last).next().map(|(_, e)| e.clone()) {
         retire_entry_locked(&mut map, &entry, true);
     }
 }
@@ -799,7 +820,7 @@ fn arm_one(shadow: &Arc<Shadow>, address: usize, slot: &Arc<FenceSlot>, frame: u
             // no protection change, and no fault can read a stale fence slot.
             let _held = entry.block_lock.lock().unwrap_or_else(|e| e.into_inner());
             if !entry.gone.load(Ordering::Acquire) {
-                *entry.fence.lock().unwrap_or_else(|e| e.into_inner()) = slot.clone();
+                if !entry.fence.lock().unwrap_or_else(|e| e.into_inner()).replace(slot.clone()) { return false; }
                 entry.last_frame.store(frame, Ordering::Release);
                 return true;
             }
@@ -829,14 +850,14 @@ fn arm_one(shadow: &Arc<Shadow>, address: usize, slot: &Arc<FenceSlot>, frame: u
         canonical: block,
         card_off: card_off as usize,
         aliases: Mutex::new(Vec::new()),
-        fence: Mutex::new(slot.clone()),
+        fence: Mutex::new(OwnershipVersion::new(slot.clone())),
         last_frame: AtomicU64::new(frame),
         block_lock: lock.clone(),
         gone: AtomicBool::new(false),
     });
     {
         let mut map = entries();
-        if map.iter().any(|(b, _)| views.iter().any(|view| *b == *view / BLOCK)) {
+        if views.iter().any(|view| map.contains_key(&(*view / BLOCK))) {
             // Another thread armed it while we looked at the views.
             drop(map);
             drop(held);
@@ -845,7 +866,7 @@ fn arm_one(shadow: &Arc<Shadow>, address: usize, slot: &Arc<FenceSlot>, frame: u
         // Publish the directory and its bits under the same lock used by
         // retirement; a previous owner cannot clear a newly published bit.
         for &view in &views {
-            map.push((view / BLOCK, entry.clone()));
+            map.insert(view / BLOCK, entry.clone());
             OWNED_BITS.set(view / BLOCK);
         }
         ACTIVE_COUNT.fetch_add(1, Ordering::AcqRel);
@@ -1102,4 +1123,26 @@ mod tests {
         }
         assert!(!OWNED_BITS.any(first / BLOCK, first / BLOCK + 3));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ownership_versions_are_independent_and_cancel_preserves_last_commit() {
+    let first = PendingFence::new();
+    let other = PendingFence::new();
+    first.publish(7);
+    other.publish(13);
+    let mut a = OwnershipVersion::new(first.state.clone());
+    let b = OwnershipVersion::new(other.state.clone());
+    let pending = PendingFence::new();
+    assert!(a.replace(pending.state.clone()));
+    let third = PendingFence::new();
+    assert!(!a.replace(third.state.clone()));
+    drop(pending);
+    assert_eq!(a.submitted(), Some(7));
+    assert_eq!(b.submitted(), Some(13));
+    assert!(a.replace(third.state.clone()));
+    third.publish(19);
+    assert_eq!(a.submitted(), Some(19));
+    assert_eq!(b.submitted(), Some(13));
 }

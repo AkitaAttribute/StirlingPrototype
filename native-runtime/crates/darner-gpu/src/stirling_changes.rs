@@ -90,6 +90,9 @@ pub(crate) fn note_range(at:usize,len:usize){
     }
 }
 pub(crate) fn note_page(page:usize){
+    // The memory dependency directory is a separate consumer from the
+    // texture event drain. Publishing one never consumes the other's event.
+    crate::stirling_renderer::certificates::invalidate_page(page);
     let word=page/64;
     if word<PAGE_WORDS{
         let bit=1u64<<(page%64);

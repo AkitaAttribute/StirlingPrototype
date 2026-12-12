@@ -72,6 +72,7 @@ pub(crate) struct Host {
     /// With [`relay_copy`]: the card's copy queue and the list for it, made
     /// once ([`Host::relay_copying`]); `None` inside if they could not be.
     relay_copying: OnceLock<Option<(Prelude, ID3D12CommandQueue)>>,
+    compute_lane: OnceLock<Option<compute_lane::Lane>>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -2514,6 +2515,7 @@ fn create() -> anyhow::Result<Host> {
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
             relay_copying: OnceLock::new(),
+            compute_lane: OnceLock::new(),
         };
         crate::pool::note_card(host.discrete_nvidia());
         Ok(host)
@@ -8984,6 +8986,7 @@ mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
 pub(crate) mod two_queues;
+mod compute_lane;
 pub(crate) mod upcheck;
 mod stirling_native;
 mod stirling_descriptor_retire;
@@ -9414,14 +9417,18 @@ impl Host {
 
     /// An allocator and a closed list for a prelude.
     fn make_prelude(&self) -> Option<Prelude> {
+        self.make_typed_prelude(D3D12_COMMAND_LIST_TYPE_DIRECT)
+    }
+
+    fn make_typed_prelude(&self, kind: D3D12_COMMAND_LIST_TYPE) -> Option<Prelude> {
         // SAFETY: plain object creation.
         let made: windows::core::Result<Prelude> = unsafe {
             (|| {
                 let allocator: ID3D12CommandAllocator =
-                    self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                    self.device.CreateCommandAllocator(kind)?;
                 let list: ID3D12GraphicsCommandList =
                     self.device
-                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                        .CreateCommandList(0, kind, &allocator, None)?;
                 list.Close()?;
                 Ok((allocator, list))
             })()
@@ -9436,6 +9443,46 @@ impl Host {
                 tracing::warn!(error = %e, "no host list for a prelude");
                 None
             }
+        }
+    }
+
+    fn compute_lane(&self) -> Option<&compute_lane::Lane> {
+        if !compute_lane::on() { return None; }
+        self.compute_lane.get_or_init(|| match compute_lane::Lane::new(&self.device) {
+            Ok(lane) => Some(lane),
+            Err(e) => {
+                tracing::warn!(error = %e, "native compute queue unavailable; compare lists use DIRECT");
+                None
+            }
+        }).as_ref()
+    }
+
+    /// Record only validated native COMPUTE lists onto the compute queue.
+    /// Graphics-only guest lists retain their existing DIRECT type.
+    fn compare_kind(&self, pieces: u64) -> D3D12_COMMAND_LIST_TYPE {
+        if pieces >= compute_lane::minimum_pieces() && self.compute_lane().is_some() {
+            D3D12_COMMAND_LIST_TYPE_COMPUTE
+        } else {
+            D3D12_COMMAND_LIST_TYPE_DIRECT
+        }
+    }
+
+    fn execute_submission_lists(&self, lists: &[Option<ID3D12CommandList>]) {
+        let mut start = 0;
+        for (i, item) in lists.iter().enumerate() {
+            if item.as_ref().is_some_and(|l| unsafe { l.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+                if start < i {
+                    before_send(&self.queue);
+                    unsafe { self.queue.ExecuteCommandLists(&lists[start..i]); }
+                }
+                let lane = self.compute_lane().unwrap_or_else(|| fail(format_args!("compute list has no native compute queue")));
+                lane.submit(&self.queue, &lists[i..i+1]).unwrap_or_else(|e| fail(format_args!("native compute handoff failed: {e}")));
+                start = i+1;
+            }
+        }
+        if start < lists.len() {
+            before_send(&self.queue);
+            unsafe { self.queue.ExecuteCommandLists(&lists[start..]); }
         }
     }
 
@@ -10205,10 +10252,15 @@ impl Host {
                 work.out += 1;
                 out_counted = true;
             }
-            any_compared.then(|| work.check.pop())
+            any_compared.then(|| {
+                let pieces = plan.ranges.iter().filter(|r| r.compared).map(|r| u64::from(r.span.pieces)).sum();
+                let kind = self.compare_kind(pieces);
+                let cached = work.check.iter().position(|(_, list)| unsafe { list.GetType() } == kind).map(|i| work.check.swap_remove(i));
+                (kind, cached)
+            })
         };
-        if let Some(cached_check) = check_prelude {
-            let Some(check) = cached_check.or_else(|| self.make_prelude()) else {
+        if let Some((kind, cached_check)) = check_prelude {
+            let Some(check) = cached_check.or_else(|| self.make_typed_prelude(kind)).or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
             let (allocator, list) = &check;
@@ -11699,8 +11751,7 @@ impl Host {
             let mut from = 0;
             for to in cuts.into_iter().chain([h.lists.len()]) {
                 // Every send through this queue runs the pre-send work first, the split ones too (#190).
-                before_send(&self.queue);
-                self.queue.ExecuteCommandLists(&h.lists[from..to]);
+                self.execute_submission_lists(&h.lists[from..to]);
                 from = to;
             }
             self.queue.Signal(&self.fence, h.fence)
@@ -12381,7 +12432,10 @@ impl Host {
         let pending_owned=crate::gpu_owned::PendingFence::new();
         if !batch.gpu_owned.is_empty(){
             wait_sent();
-            if !late && own.is_none() && put_beside.is_empty() && later_slots.is_none() && batch.placed.is_empty() && async_preludes.is_none() && !crate::heap_twin::active(){
+            // A late submission may admit new owners once earlier eager landings
+            // are clear. Do not trap memory that a previous landing can read.
+            let ownership_quiet = !late || { let active = line(); active.line.is_empty() && !active.settling };
+            if ownership_quiet && own.is_none() && put_beside.is_empty() && later_slots.is_none() && batch.placed.is_empty() && async_preludes.is_none() && !crate::heap_twin::active(){
                 drop(heaps_synced.take());
                 crate::descriptor::make_waiting();
             }
@@ -12399,8 +12453,8 @@ impl Host {
                 // the eager path, or when an indexed writer may overlap it.
                 let overlap=batch.declared.iter().any(|(_,ranges)|ranges.iter().any(|&(a,b)|a<end&&b>at));
                 let indexed=picked.written.iter().chain(picked.looked.iter()).any(|(_,a,n)|*a<end&&a.saturating_add(*n)>at);
-                if !overlap && !indexed && !conflicts.contains(&at) && !crate::gpu_owned::any_in_range(at,end)
-                    && !late && own.is_none() && put_beside.is_empty() && later_slots.is_none()
+                if !overlap && !indexed && !conflicts.contains(&at) && (!crate::gpu_owned::any_in_range(at,end) || crate::gpu_owned::all_owned_by(shadow.id(),at,end))
+                    && ownership_quiet && own.is_none() && put_beside.is_empty() && later_slots.is_none()
                     && batch.placed.is_empty() && async_preludes.is_none() && !crate::heap_twin::active()
                     && crate::gpu_owned::admit_pending(&shadow,at,&pending_owned){
                     batch.gpu_owned.push((shadow,at));
@@ -12694,8 +12748,7 @@ impl Host {
                 pending_owned.publish(*submitted);
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
-                    before_send(&self.queue);
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
+                    self.execute_submission_lists(&lists[from..to]);
                     from = to;
                 }
                 self.queue.Signal(&self.fence, *submitted)
@@ -12755,8 +12808,7 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                before_send(&self.queue);
-                self.queue.ExecuteCommandLists(group);
+                self.execute_submission_lists(group);
                 self.card_sent();
                 if let Err(e) = self.queue.Signal(&self.fence, *submitted) {
                     fail(format_args!("host submission could not be followed by a fence signal ({e})"));
@@ -16138,6 +16190,11 @@ fn submit_split_line(frames: f64) {
         filter_ms_per_frame=filter[3]/1e6,
         prelock_plan_ms_per_frame=PRELOCK_PLAN_NS.swap(0,Ordering::Relaxed) as f64/frames/1e6,
         "in-place epoch-validated refresh classifier");
+    let [hits, checks, unknown] = crate::stirling_renderer::certificates::stats();
+    tracing::info!(target:"stirling::memory_certificates",
+        hits_per_frame=hits as f64/frames, full_checks_per_frame=checks as f64/frames,
+        unknown_invalidations_per_frame=unknown as f64/frames,
+        "producer-invalidated resource certificates");
     scoped_line(frames);
     watch_pipe::log_line(frames);
 }
@@ -19482,7 +19539,7 @@ impl Meter {
                     if k>=old_k && u>=old_u {
                         let kernel_ms = (k-old_k) as f64/10_000.0;
                         let user_ms = (u-old_u) as f64/10_000.0;
-                        crate::list::thin::cpu_window(kernel_ms+user_ms, elapsed.as_secs_f64()*1000.0);
+                        crate::list::thin::cpu_window(kernel_ms+user_ms, elapsed.as_secs_f64()*1000.0, ms, draws);
                         tracing::info!(target:"stirling::cpu_budget", compact=send::compact_enabled(),
                             frames=self.frames, draws_per_frame=draws,
                             cpu_ms=kernel_ms+user_ms, cpu_ms_per_frame=(kernel_ms+user_ms)/frames,
