@@ -105,6 +105,70 @@ impl Admission {
         AdmissionDecision { lanes, idle_spin: cpu < 75.0 && !slower && !starved && frame_ms <= 1000.0/30.0 }
     }
 }
+/// Additional recording capacity is a bounded experiment, not a process CPU
+/// quota. Only urgent work can use reserve lanes. Back off if matched frame
+/// throughput worsens, or the CPU loses its spare capacity.
+#[derive(Default)]
+pub(crate) struct ReserveAdmission {
+    previous_ms: f64,
+    previous_draws: f64,
+    cooldown: u8,
+    pending: bool,
+    trial_ms: f64,
+    trial_draws: f64,
+}
+impl ReserveAdmission {
+    pub(crate) fn observe(&mut self, base:usize, active:usize, max:usize,
+        cpu:f64, ms:f64, draws:f64, starvation:f64, urgent:usize)->usize {
+        if base>=max { return base; }
+        let active=active.clamp(base,max);
+        if !cpu.is_finite() || !ms.is_finite() || !draws.is_finite() ||
+            !starvation.is_finite() || ms<=0. || draws<=0. { return active; }
+        let matched= self.previous_draws>0. && (draws/self.previous_draws-1.).abs()<=0.1;
+        let trial_matched=self.trial_draws>0. && (draws/self.trial_draws-1.).abs()<=0.1;
+        let old_ms=self.previous_ms;
+        self.previous_ms=ms; self.previous_draws=draws;
+        if cpu>=88. || (self.pending && trial_matched && ms>self.trial_ms*1.08) {
+            self.cooldown=5; self.pending=false;
+            return active.saturating_sub(1).max(base);
+        }
+        if self.pending {
+            self.pending=false; self.cooldown=2;
+            // No demonstrated gain: relinquish the extra lane. A route
+            // change is not a valid comparison either.
+            if !trial_matched || ms>=self.trial_ms*0.98 {
+                self.cooldown=5;
+                return active.saturating_sub(1).max(base);
+            }
+            return active;
+        }
+        if self.cooldown>0 { self.cooldown-=1; return active; }
+        if active<max && cpu<78. && ms>1000./30. && starvation>=4.
+            && starvation>=ms*0.12 && urgent>=active*2 && matched && ms<=old_ms*1.10 {
+            self.pending=true; self.trial_ms=ms; self.trial_draws=draws;
+            return active+1;
+        }
+        if active>base && (urgent<base || starvation<2.) {
+            self.cooldown=2;
+            return active-1;
+        }
+        active
+    }
+}
+#[cfg(test)]
+#[test]
+fn reserve_lanes_only_stay_when_matched_frames_improve() {
+    let mut a=ReserveAdmission::default();
+    assert_eq!(a.observe(8,8,12,66.,95.,10000.,25.,132),8);
+    assert_eq!(a.observe(8,8,12,66.,95.,10000.,25.,132),9);
+    assert_eq!(a.observe(8,9,12,70.,85.,10000.,20.,130),9);
+    assert_eq!(a.observe(8,9,12,92.,85.,10000.,20.,130),8);
+    let mut b=ReserveAdmission::default();
+    assert_eq!(b.observe(8,8,12,65.,90.,10000.,25.,132),8);
+    assert_eq!(b.observe(8,8,12,65.,90.,10000.,25.,132),9);
+    assert_eq!(b.observe(8,9,12,69.,90.,10000.,25.,132),8);
+    assert_eq!(b.observe(8,8,12,65.,90.,10000.,25.,132),8);
+}
 static ALLOW_IDLE_SPIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(crate) fn idle_spin_allowed() -> bool {
     ALLOW_IDLE_SPIN.load(Ordering::Relaxed)

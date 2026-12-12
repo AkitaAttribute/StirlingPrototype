@@ -564,7 +564,7 @@ const MOST: usize = 12288;
 /// refresh of the host copy already covers those gaps.
 fn join_gap() -> usize {
     static GAP: OnceLock<usize> = OnceLock::new();
-    *GAP.get_or_init(|| std::env::var("DARNER_CARD_STEPS_JOIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+    *GAP.get_or_init(|| std::env::var("DARNER_CARD_STEPS_JOIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(128))
 }
 
 /// A range of a host copy that steps read, and where it goes in the buffer

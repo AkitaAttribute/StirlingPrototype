@@ -397,7 +397,7 @@ pub(crate) fn no_mirror() -> bool {
 /// opt-in policy for writable resources and never retire live mirrors here.
 fn adaptive_readonly_mirrors() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("STIRLING_READONLY_MIRRORS").is_none_or(|v| v!="0"))
+    *ON.get_or_init(|| std::env::var_os("STIRLING_READONLY_MIRRORS").is_some_and(|v| v=="1"))
 }
 fn wholly_gpu_readonly(start:u64,len:u64)->bool {
     let Some(end)=start.checked_add(len) else { return false; };
@@ -9751,7 +9751,13 @@ impl Shadow {
         }
         use crate::stirling_renderer::certificates::{self, Certificate};
         let mapping = crate::watch::changes();
-        let visible = !self.has_pending.load(Ordering::Acquire) &&
+        // The normal journal is the authority until the cross-submission
+        // certificate path passes matched visual tests. In particular do not
+        // drain the heap hook journal thousands of times per frame merely
+        // to test eligibility for a certificate that is not in use.
+        static CERTIFICATES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *CERTIFICATES.get_or_init(||std::env::var_os("STIRLING_RANGE_CERTIFICATES").is_some_and(|v|v=="1"));
+        let visible = enabled && !self.has_pending.load(Ordering::Acquire) &&
             Certificate::eligible(from, to) && crate::watch::certificate_visible(from, to);
         let proof = if visible { self.clean_certificate.get(start,end,from,to) } else { None };
         if let Some(cert) = proof
