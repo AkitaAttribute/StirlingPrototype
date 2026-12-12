@@ -16820,20 +16820,29 @@ impl Batch {
         type Span = (std::sync::Arc<crate::shadow::Shadow>,usize,usize);
         let partial: Vec<std::sync::OnceLock<Vec<Span>>> =
             (0..runs.len()).map(|_|std::sync::OnceLock::new()).collect();
-        crate::shadow::wide_each_scoped(runs.len(), 4, &|a,b| {
+        // Deferred also holds apartment-bound COM interfaces. Extract only
+        // thread-safe shadow references and integer ranges on the caller;
+        // never transfer a HostList or its Deferred to a worker.
+        let snapshots: Vec<Vec<Span>>=runs.iter().map(|list| {
+            list.deferred().copies.iter().filter_map(|step| {
+                if let Step::Refresh(shadow,address,len)=step {
+                    Some((shadow.clone(),*address,*address+*len))
+                } else { None }
+            }).collect()
+        }).collect();
+        crate::shadow::wide_each_scoped(snapshots.len(), 4, &|a,b| {
             for i in a..b {
                 let mut spans: Vec<Span> = Vec::new();
                 let mut at = ByCopy::<usize>::default();
-                for step in &runs[i].deferred().copies {
-                    let Step::Refresh(shadow,address,len)=step else { continue; };
+                for (shadow,from,to) in &snapshots[i] {
                     let key=std::sync::Arc::as_ptr(shadow) as usize;
                     let j=*at.entry(key).or_insert_with(|| {
-                        spans.push((shadow.clone(),*address,*address+*len));
+                        spans.push((shadow.clone(),*from,*to));
                         spans.len()-1
                     });
                     let span=&mut spans[j];
-                    span.1=span.1.min(*address);
-                    span.2=span.2.max(*address+*len);
+                    span.1=span.1.min(*from);
+                    span.2=span.2.max(*to);
                 }
                 let _=partial[i].set(spans);
             }
@@ -19197,7 +19206,7 @@ fn frame_times_line(intervals: &mut Vec<f32>) {
     if let Some((p99, low)) = crate::stirling_policy::frame_tail(intervals) {
         let packed = (u64::from(p99.to_bits()) << 32) | u64::from(low.to_bits());
         STIRLING_FRAME_TAIL.store(packed, std::sync::atomic::Ordering::Relaxed);
-        tracing::info!(target: "stirling::performance", p99_ms = p99, low_1pct_fps = low, "rendered frame tail");
+        tracing::info!(target: "stirling::performance", p99_ms = p99, low_1pct_fps = low, intervals_ms = ?intervals, "rendered frame tail");
     }
     let at = |q: f32| intervals[((intervals.len() - 1) as f32 * q).round() as usize];
     let over = |ms: f32| intervals.iter().filter(|&&t| t > ms).count();
