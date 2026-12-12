@@ -2798,6 +2798,9 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         // Choose the window placement cap using the live DXGI budget, not
         // a fixed 6 GiB ceiling on 24 GiB and larger adapters.
         ("DARNER_CARD_WINDOWS_MB", "auto"),
+        // Narrow only the host's placed-buffer copy synchronization.
+        // Guest-wide barriers and pipeline sync retain conservative ordering.
+        ("DARNER_NARROW_BARRIERS", "place"),
         ("DARNER_CARD_WINDOWS_PERCENT", "88"),
         ("DARNER_CARD_ALL", "0"),
         ("DARNER_NO_MIRROR", "0"),
