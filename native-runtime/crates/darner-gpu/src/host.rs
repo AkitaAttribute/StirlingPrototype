@@ -12381,7 +12381,10 @@ impl Host {
         let pending_owned=crate::gpu_owned::PendingFence::new();
         if !batch.gpu_owned.is_empty(){
             wait_sent();
-            if !late && own.is_none() && put_beside.is_empty() && later_slots.is_none() && batch.placed.is_empty() && async_preludes.is_none() && !crate::heap_twin::active(){
+            // A late submission may admit new owners once earlier eager landings
+            // are clear. Do not trap memory that a previous landing can read.
+            let ownership_quiet = !late || { let active = line(); active.line.is_empty() && !active.settling };
+            if ownership_quiet && own.is_none() && put_beside.is_empty() && later_slots.is_none() && batch.placed.is_empty() && async_preludes.is_none() && !crate::heap_twin::active(){
                 drop(heaps_synced.take());
                 crate::descriptor::make_waiting();
             }
@@ -12399,8 +12402,8 @@ impl Host {
                 // the eager path, or when an indexed writer may overlap it.
                 let overlap=batch.declared.iter().any(|(_,ranges)|ranges.iter().any(|&(a,b)|a<end&&b>at));
                 let indexed=picked.written.iter().chain(picked.looked.iter()).any(|(_,a,n)|*a<end&&a.saturating_add(*n)>at);
-                if !overlap && !indexed && !conflicts.contains(&at) && !crate::gpu_owned::any_in_range(at,end)
-                    && !late && own.is_none() && put_beside.is_empty() && later_slots.is_none()
+                if !overlap && !indexed && !conflicts.contains(&at) && (!crate::gpu_owned::any_in_range(at,end) || crate::gpu_owned::all_owned_by(shadow.id(),at,end))
+                    && ownership_quiet && own.is_none() && put_beside.is_empty() && later_slots.is_none()
                     && batch.placed.is_empty() && async_preludes.is_none() && !crate::heap_twin::active()
                     && crate::gpu_owned::admit_pending(&shadow,at,&pending_owned){
                     batch.gpu_owned.push((shadow,at));

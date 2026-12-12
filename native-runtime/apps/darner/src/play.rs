@@ -2799,7 +2799,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         ("DARNER_CARD_WINDOWS_PERCENT", "88"),
         ("DARNER_CARD_ALL", "0"),
         ("DARNER_NO_MIRROR", "0"),
-        ("DARNER_LAZY_BACK", "0"),
+        ("DARNER_LAZY_BACK", "1"),
         ("DARNER_GPU_OWNED", "0"),
         ("DARNER_WC_NO_BACK", "1"),
         ("DARNER_WC_NO_BACK_PC", "0"),
