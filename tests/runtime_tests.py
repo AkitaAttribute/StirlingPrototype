@@ -81,11 +81,15 @@ SHADER = [
     "wave64_uav_order_negative_controls_and_divergent_safety",
     "exact64_values",
     "stirling_optional_proof_budget_exhaustion_is_conservative",
-    "one_half_lds_runs_hold",
-    "free_guards_are_exact",
+    "lds_accesses_after_the_last_plain_write_need_no_meeting",
+    "half_meet_orders_a_128_thread_lds_region",
+    "divergent_broadcast_quad_read_is_guarded",
 ]
+# These tests consume external game shader captures, not repository fixtures.
+SHADER_CAPTURE = ["one_half_lds_runs_hold", "free_guards_are_exact"]
 
-def run_group(root, package, features, names, output):
+
+def run_group(root, package, features, names, output, captures=False):
     env = os.environ.copy()
     env.update(CARGO_PROFILE_RELEASE_LTO="false", CARGO_PROFILE_RELEASE_CODEGEN_UNITS="16",
                CARGO_PROFILE_RELEASE_DEBUG="0", CARGO_PROFILE_RELEASE_OPT_LEVEL="2",
@@ -94,6 +98,26 @@ def run_group(root, package, features, names, output):
     output.mkdir(parents=True, exist_ok=True)
     def save():
         (output / "summary.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    if package == "darner-shader" and not captures:
+        report["external_fixture_tests"] = [
+            {"name": name, "status": "NOT_RUN_EXTERNAL_FIXTURES",
+             "reason": "Requires KEEP_OLD_DIR with captured .compute.cdxil shaders; use --group shader-capture"}
+            for name in SHADER_CAPTURE
+        ]
+        for row in report["external_fixture_tests"]:
+            print(f"{package}::{row['name']}: {row['status']}", flush=True)
+    if captures:
+        fixture_dir = env.get("KEEP_OLD_DIR")
+        if not fixture_dir or not Path(fixture_dir).is_dir():
+            raise ValueError("shader-capture requires KEEP_OLD_DIR pointing to actual captured shader files")
+        env["KEEP_OLD_DIR"] = str(Path(fixture_dir).resolve())
+        hashes = env.get("KEEP_OLD_HASHES", "191ecaed66eea3b1,ab5455fc6abb804f,65de113e23fa4fdd,b8f3f7979d6bbc50")
+        requested = [h.strip() for h in hashes.split(",") if h.strip()]
+        if not requested or any(not (Path(env["KEEP_OLD_DIR"]) / (h + ".compute.cdxil")).is_file() for h in requested):
+            raise ValueError("shader-capture requires every requested shader fixture")
+        env["KEEP_OLD_HASHES"] = ",".join(requested)
+        if int(env.get("KEEP_OLD_SEEDS", "24")) <= 0:
+            raise ValueError("KEEP_OLD_SEEDS must be positive")
     save()
     cmd = ["cargo", "+stable", "test", "--release", "--locked", "--target",
            "x86_64-pc-windows-msvc", "-p", package, "--features", features, "--lib",
@@ -132,9 +156,11 @@ def run_group(root, package, features, names, output):
             continue
         start = time.perf_counter()
         try:
-            p = subprocess.run([exe, matches[0], "--exact", "--nocapture", "--test-threads=1"],
-                               cwd=root, text=True, stdout=subprocess.PIPE,
-                               stderr=subprocess.STDOUT, timeout=180)
+            invocation = [exe, matches[0], "--exact", "--nocapture", "--test-threads=1"]
+            if captures:
+                invocation.append("--ignored")
+            p = subprocess.run(invocation, cwd=root, text=True, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, env=env, timeout=1800 if captures else 180)
             log = p.stdout
             status = "PASS" if p.returncode == 0 and "1 passed; 0 failed" in log else "FAIL"
             if status == "PASS" and any(s in log.lower() for s in
@@ -166,8 +192,8 @@ def run_group(root, package, features, names, output):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("runtime", type=Path)
-    p.add_argument("--group", choices=["gpu","shader"], required=True)
+    p.add_argument("--group", choices=["gpu","shader","shader-capture"], required=True)
     p.add_argument("--output", type=Path, required=True)
     args = p.parse_args()
-    package, features, names = ("darner-gpu","diagnostics",GPU) if args.group == "gpu" else ("darner-shader","host",SHADER)
-    run_group(args.runtime.resolve(),package,features,names,args.output.resolve())
+    package, features, names = ("darner-gpu","diagnostics",GPU) if args.group == "gpu" else ("darner-shader","host",SHADER_CAPTURE if args.group == "shader-capture" else SHADER)
+    run_group(args.runtime.resolve(),package,features,names,args.output.resolve(), captures=args.group == "shader-capture")

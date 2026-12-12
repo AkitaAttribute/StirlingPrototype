@@ -82,10 +82,7 @@ fn one_half_lds_runs_hold() {
     let was = lower::TEST_HOST_WAVE.replace(Some(32));
     let mut failed = Vec::new();
     for hash in hashes.split(',').map(str::trim).filter(|h| !h.is_empty()) {
-        let Some((bytes, native)) = program(hash) else {
-            eprintln!("{hash}: no container");
-            continue;
-        };
+        let (bytes, native) = program(hash).unwrap_or_else(|| panic!("{hash}: missing or invalid compute shader fixture"));
         let count = |on: bool| {
             let before = lds_batch::TEST_ON.replace(Some(on));
             lds_batch::LAST.set(Vec::new());
@@ -128,6 +125,7 @@ fn one_half_lds_runs_hold() {
                 }
             }
         }
+        assert!(compared > 0, "{hash}: no completed comparison worlds");
         eprintln!("{hash}: {compared} worlds, {runs} runs of those accesses, all by their half");
     }
     lower::TEST_HOST_WAVE.set(was);
@@ -145,10 +143,8 @@ fn free_guards_are_exact() {
     let was = lower::TEST_HOST_WAVE.replace(Some(32));
     let mut failed = Vec::new();
     for hash in hashes.split(',').map(str::trim).filter(|h| !h.is_empty()) {
-        let Ok(bytes) = std::fs::read(dir.join(format!("{hash}.compute.cdxil"))) else {
-            eprintln!("{hash}: no container");
-            continue;
-        };
+        let bytes = std::fs::read(dir.join(format!("{hash}.compute.cdxil")))
+            .unwrap_or_else(|e| panic!("{hash}: missing shader fixture: {e}"));
         let c = crate::dxbc::Container::parse(&bytes).expect("container");
         let part = c.part(crate::dxbc::FourCC::DXIL).or(c.part(crate::dxbc::FourCC::ACCC)).expect("part");
         let native = crate::native_programs(part.data)
@@ -223,6 +219,7 @@ fn free_guards_are_exact() {
             spoilt += spoiled.spoilt;
             words += reference.memory.words.len();
         }
+        assert!(compared > 0, "{hash}: no completed comparison worlds");
         eprintln!(
             "{hash}: {compared} worlds the same ({words} memory words written, {spoilt} lane values spoilt); every guarded write spoilt: {caught} of {compared} worlds differ; free writes spoilt in every lane outside EXEC: {wide_same} of {compared} the same"
         );
