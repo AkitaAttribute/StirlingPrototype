@@ -1860,7 +1860,7 @@ fn card_clock_watch(clock: &'static CardClock) {
 
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
 /// frame's time.
-fn card_clock_line(frames: f64, ms: f64) {
+fn card_clock_line(frames: f64, ms: f64) -> f64 {
     gaps::report();
     let [idle, behind, stood] =
         [0, 1, 2].map(|i| take(&CARD_CLOCK_US[i], &CARD_CLOCK_TAKEN[i]) as f64 / 1000.0 / frames);
@@ -1869,6 +1869,7 @@ fn card_clock_line(frames: f64, ms: f64) {
          {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest outside marked submit work; the submitting thread stood waiting for the card {stood:.1} ms",
         if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 }
     );
+    behind
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
@@ -12025,7 +12026,7 @@ impl Host {
         let mut spans_prepared = crate::watch::once();
         if spans_prepared {
             let began = std::time::Instant::now();
-            batch.copy_spans(runs);
+            batch.copy_spans_parallel(runs);
             PRELOCK_PLAN_NS.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         next("submit: the submission lock");
@@ -16808,6 +16809,52 @@ impl Batch {
     /// shaders may be writing are looked at ([`Batch::stale_under_flights`]).
     /// One walk over the steps for both, where there were two, each with a
     /// table of its own.
+    fn copy_spans_parallel(&mut self, runs: &[&HostList]) {
+        if runs.len() < 8 || crate::shadow::wide_threads() == 0 {
+            self.copy_spans(runs);
+            return;
+        }
+        // Independent closed-list plans can be constructed by existing workers.
+        // No reads of guest bytes, no ownership updates, no fence publication.
+        // Preserve first-appearance order when combining the results.
+        type Span = (std::sync::Arc<crate::shadow::Shadow>,usize,usize);
+        let partial: Vec<std::sync::OnceLock<Vec<Span>>> =
+            (0..runs.len()).map(|_|std::sync::OnceLock::new()).collect();
+        crate::shadow::wide_each_scoped(runs.len(), 4, &|a,b| {
+            for i in a..b {
+                let mut spans: Vec<Span> = Vec::new();
+                let mut at = ByCopy::<usize>::default();
+                for step in &runs[i].deferred().copies {
+                    let Step::Refresh(shadow,address,len)=step else { continue; };
+                    let key=std::sync::Arc::as_ptr(shadow) as usize;
+                    let j=*at.entry(key).or_insert_with(|| {
+                        spans.push((shadow.clone(),*address,*address+*len));
+                        spans.len()-1
+                    });
+                    let span=&mut spans[j];
+                    span.1=span.1.min(*address);
+                    span.2=span.2.max(*address+*len);
+                }
+                let _=partial[i].set(spans);
+            }
+        });
+        self.spans.clear();
+        self.spans_at.clear();
+        for plan in partial {
+            for (shadow,from,to) in plan.into_inner().expect("every list planned") {
+                let key=std::sync::Arc::as_ptr(&shadow) as usize;
+                if let Some(&i)=self.spans_at.get(&key) {
+                    let span=&mut self.spans[i];
+                    span.1=span.1.min(from);
+                    span.2=span.2.max(to);
+                } else {
+                    self.spans_at.insert(key,self.spans.len());
+                    self.spans.push((shadow,from,to));
+                }
+            }
+        }
+    }
+
     fn copy_spans(&mut self, runs: &[&HostList]) {
         self.spans.clear();
         self.spans_at.clear();
@@ -19521,6 +19568,7 @@ impl Meter {
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         METER_FPS_TENTHS.store((fps * 10.0).round() as u32, Ordering::Relaxed);
         let draws = (drawn - self.drawn) as f64 / frames;
+        let starvation_ms = card_clock_line(frames, ms);
         // Whole-process CPU time, not a sum of overlapping renderer stage clocks.
         // Take the counter at the same frame-window boundary, and exclude the
         // first sample (which has no matching CPU counter at its start).
@@ -19539,7 +19587,7 @@ impl Meter {
                     if k>=old_k && u>=old_u {
                         let kernel_ms = (k-old_k) as f64/10_000.0;
                         let user_ms = (u-old_u) as f64/10_000.0;
-                        crate::list::thin::cpu_window(kernel_ms+user_ms, elapsed.as_secs_f64()*1000.0, ms, draws);
+                        crate::list::thin::cpu_window(kernel_ms+user_ms, elapsed.as_secs_f64()*1000.0, ms, draws, starvation_ms);
                         tracing::info!(target:"stirling::cpu_budget", compact=send::compact_enabled(),
                             frames=self.frames, draws_per_frame=draws,
                             cpu_ms=kernel_ms+user_ms, cpu_ms_per_frame=(kernel_ms+user_ms)/frames,
@@ -19586,7 +19634,6 @@ impl Meter {
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);
         crate::resource::slot_evict_line();
-        card_clock_line(frames, ms);
         crate::cardmeter::line(frames);
         two_queues::line(frames);
         #[cfg(feature = "diagnostics")]

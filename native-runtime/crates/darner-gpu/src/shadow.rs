@@ -89,7 +89,7 @@ pub(crate) struct Shadow {
     copied: Box<[AtomicU64]>,
     /// Resource identity owns its subscription; freed/reused addresses
     /// cannot inherit a prior resource's certificate.
-    clean_certificate: std::sync::OnceLock<crate::stirling_renderer::certificates::Certificate>,
+    clean_certificate: crate::stirling_renderer::certificates::RangeCertificates,
     /// Two ranges of title memory taken whole, the last one and the longest,
     /// and the asking after which each was ([`Shadow::copy_stale`]). A page
     /// a range holds in part cannot say so in `copied`. Written under
@@ -8340,7 +8340,7 @@ impl Shadow {
             len,
             copy_lock: Mutex::new(()),
             copied: (0..pages as usize).map(|_| AtomicU64::new(0)).collect(),
-            clean_certificate: std::sync::OnceLock::new(),
+            clean_certificate: Default::default(),
             ranged_seq: AtomicU64::new(0),
             ranged: [const { (AtomicUsize::new(0), AtomicUsize::new(0), AtomicU64::new(0)) }; 2],
             memo: (0..if range_memo() && len > 4096 { MEMO_SLOTS } else { 0 })
@@ -8775,7 +8775,7 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
-        if let Some(cert) = self.clean_certificate.get() { cert.invalidate(); }
+        self.clean_certificate.invalidate();
         // Eager writers must consume an earlier GPU-owned page before
         // declaring another write against its CPU mirror.
         if crate::gpu_owned::has_any(){crate::gpu_owned::ensure_cpu_accessible(address,len);}
@@ -9736,8 +9736,8 @@ impl Shadow {
         use crate::stirling_renderer::certificates::{self, Certificate};
         let mapping = crate::watch::changes();
         let visible = !self.has_pending.load(Ordering::Acquire) &&
-            Certificate::eligible(start, end) && crate::watch::certificate_visible(from, to);
-        let proof = visible.then(|| self.clean_certificate.get_or_init(|| Certificate::new(start, end)));
+            Certificate::eligible(from, to) && crate::watch::certificate_visible(from, to);
+        let proof = if visible { self.clean_certificate.get(start,end,from,to) } else { None };
         if let Some(cert) = proof
             && cert.current(from, to, mapping)
             && !self.has_pending.load(Ordering::Acquire)
@@ -10654,7 +10654,7 @@ impl Shadow {
     /// refresh of each copies (and sends) it again. The caller holds
     /// `copy_lock`.
     fn forget_taken(&self) {
-        if let Some(cert) = self.clean_certificate.get() { cert.invalidate(); }
+        self.clean_certificate.invalidate();
         for stamp in self.copied.iter() {
             stamp.store(0, Ordering::Release);
         }
@@ -10668,7 +10668,7 @@ impl Shadow {
         }
         self.ranged_seq.store(seq + 2, Ordering::Release);
         // Also invalidate a certificate registered concurrently with reset.
-        if let Some(cert) = self.clean_certificate.get() { cert.invalidate(); }
+        self.clean_certificate.invalidate();
     }
 
     /// Whether the side shaders see is in the card's own memory: not a second side in the PC's

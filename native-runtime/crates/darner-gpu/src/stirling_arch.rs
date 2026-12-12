@@ -64,6 +64,12 @@ impl Admission {
     }
     pub(crate) fn observe(&mut self, current: usize, total: usize, cpu: f64,
         frame_ms: f64, draws: f64, urgent: usize) -> AdmissionDecision {
+        self.observe_deadline(current,total,cpu,frame_ms,draws,urgent,0.)
+    }
+    /// GPU starvation is time with no queued GPU work while the CPU prepares.
+    /// Do not throttle speculative recording solely because frames are slow.
+    pub(crate) fn observe_deadline(&mut self, current: usize, total: usize, cpu: f64,
+        frame_ms: f64, draws: f64, urgent: usize, starvation_ms: f64) -> AdmissionDecision {
         let current = current.clamp(1, total.max(1));
         if total == 0 || !cpu.is_finite() || !frame_ms.is_finite() ||
             !draws.is_finite() || frame_ms <= 0.0 || draws < 0.0 {
@@ -77,6 +83,11 @@ impl Admission {
         self.previous_draws = draws;
         // Urgent work is never restricted. Slow frames while urgent work is
         // queued indicate contention, so give it more CPU by removing speculation.
+        let starved = starvation_ms.is_finite() && starvation_ms >= 4.0 && starvation_ms >= frame_ms * 0.12;
+        if starved && frame_ms > 1000.0/30.0 && cpu < 85.0 {
+            self.quiet = 0;
+            return AdmissionDecision { lanes: total, idle_spin: false };
+        }
         let pressure = cpu >= 85.0 || (cpu >= 72.0 && slower && urgent != 0);
         let lanes = if pressure {
             self.quiet = 0;
@@ -91,7 +102,7 @@ impl Admission {
             self.quiet = 0;
             current
         };
-        AdmissionDecision { lanes, idle_spin: cpu < 75.0 && !slower }
+        AdmissionDecision { lanes, idle_spin: cpu < 75.0 && !slower && !starved && frame_ms <= 1000.0/30.0 }
     }
 }
 static ALLOW_IDLE_SPIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -179,6 +190,14 @@ mod tests {
         assert_eq!(a.observe(6, 8, 65., 100., 9000., 0).lanes, 7);
         assert_eq!(a.observe(1, 8, 99., 80., 5000., 10).lanes, 1);
         assert!(!a.observe(1, 8, 99., 80., 5000., 10).idle_spin);
+    }
+    #[test]
+    fn starved_gpu_recovers_parallel_recording_even_with_urgent_work() {
+        let mut a=Admission::new();
+        assert_eq!(a.observe_deadline(2,8,56.,910.,9000.,152,304.),
+            AdmissionDecision { lanes:8,idle_spin:false });
+        assert_eq!(a.observe_deadline(8,8,98.,90.,9000.,152,30.).lanes,6);
+        assert!(!a.observe_deadline(6,8,65.,80.,9000.,0,0.).idle_spin);
     }
     #[test]
     fn deadline_queue_promotes_once_and_preserves_both_orders() {
