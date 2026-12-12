@@ -1306,10 +1306,17 @@ fn take_compact(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::Di
     };
     // Same joined worker pool and source lifetime used by legacy fill().
     // No additional submission thread or background copy survives the take.
-    if tasks>1 && compact_parallel(){crate::land::each_under(tasks,&work);}
-    else{for i in 0..tasks{work(i);}}
+    let grain=compact_upload::task_grain(tasks);
+    let claims=tasks.div_ceil(grain);
+    if tasks>1 && compact_parallel(){
+        crate::land::each_under(claims,&|group|{
+            for i in group*grain..((group+1)*grain).min(tasks){work(i);}
+        });
+    }else{for i in 0..tasks{work(i);}}
     static TASKS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+    static CLAIMS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
     TASKS.fetch_add(tasks as u64,Ordering::Relaxed);
+    CLAIMS.fetch_add(if compact_parallel(){claims}else{tasks} as u64,Ordering::Relaxed);
     static PACKETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static WORDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let before = PACKETS.fetch_add(total_packets,Ordering::Relaxed);
@@ -1318,7 +1325,7 @@ fn take_compact(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::Di
     if before==0 || after/1_000_000!=before/1_000_000 {
         tracing::info!(target:"stirling::native_transfer",packets=after,words,
             cpu_word_records_avoided=words.saturating_sub(after),
-            packing_tasks=TASKS.load(Ordering::Relaxed),parallel=compact_parallel(),"compact exact-run GPU uploads");
+            packing_tasks=TASKS.load(Ordering::Relaxed),worker_claims=CLAIMS.load(Ordering::Relaxed),parallel=compact_parallel(),"compact exact-run GPU uploads");
     }
     STATS[0].fetch_add(plan.runs.iter().map(|r|r.2 as u64).sum::<u64>(),Ordering::Relaxed);
     STATS[1].fetch_add(plan.runs.len() as u64,Ordering::Relaxed);

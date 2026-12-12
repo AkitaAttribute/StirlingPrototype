@@ -81,7 +81,11 @@ fn hold(mean: &mut f64, gap: Option<f64>, ago: Option<f64>) -> f64 {
     let Some(ago) = ago else {
         return 0.0;
     };
-    let hold = (*mean * SHARE - ago).min(*mean * HOLD_MOST);
+    // A slow renderer must not add another half-frame of input latency.
+    // Keep normal pacing intact near 30 FPS, but limit artificial delay
+    // when sustained ready intervals exceed 50 ms.
+    let cap = if *mean > 50e6 { 8e6 } else { *mean * HOLD_MOST };
+    let hold = (*mean * SHARE - ago).min(cap);
     if hold < LEAST_NS { 0.0 } else { hold }
 }
 
@@ -222,6 +226,13 @@ mod tests {
         assert_eq!(hold(&mut mean, Some(40.0 * ms), Some(38.5 * ms)), 0.0);
         // Never longer than three fifths of the mean.
         assert_eq!(hold(&mut mean, Some(40.0 * ms), Some(2.0 * ms)), 24.0 * ms);
+    }
+
+    #[test]
+    fn slow_frames_do_not_acquire_another_half_frame_of_latency() {
+        let mut mean=90e6;
+        assert_eq!(hold(&mut mean,Some(90e6),Some(20e6)),8e6);
+        assert_eq!(hold(&mut mean,Some(90e6),Some(100e6)),0.);
     }
 
     /// Presents ready 25 and 50 ms apart in turn are shown some 37 ms apart,
