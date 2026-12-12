@@ -9,6 +9,13 @@ from pathlib import Path
 from compare_cpu import summarize
 
 
+def tail_improves(before, after, key, factor, higher):
+    a, b = before.get(key), after.get(key)
+    if not all(isinstance(x,(int,float)) and math.isfinite(x) and x>0 for x in (a,b)):
+        return False
+    return b >= a*factor if higher else b <= a*factor
+
+
 def compare(before, after, logical_cpus, min_samples=90, min_gain=.10):
     for row in (before, after):
         for key in ("samples", "fps", "mean_cpu_cores", "draws_per_frame"):
@@ -23,6 +30,9 @@ def compare(before, after, logical_cpus, min_samples=90, min_gain=.10):
         "coverage": min(before["samples"], after["samples"]) >= min_samples,
         "draw_workload": abs(after["draws_per_frame"] / before["draws_per_frame"] - 1) <= .05,
         "fps_gain": fps_gain >= min_gain,
+        "tail_coverage": all(row.get("tail_samples",0) >= max(min_samples,math.ceil(.95*row["samples"])) for row in (before,after)),
+        "p99_improvement": tail_improves(before,after,"p99_ms",1-min_gain,False),
+        "low_1pct_improvement": tail_improves(before,after,"low_1pct_fps",1+min_gain,True),
         "process_cpu_budget": cpu_percent <= 90,
     }
     return {"baseline": before, "candidate": after, "fps_gain": fps_gain,

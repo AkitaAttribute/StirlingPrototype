@@ -45,13 +45,13 @@ fn every() -> u64 {
 /// The most bytes of hot pages (`DARNER_HOT_PAGES_MB`; 1024).
 fn cap() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
-    *N.get_or_init(|| env_u64("DARNER_HOT_PAGES_MB", 1024) << 20)
+    *N.get_or_init(|| env_u64("DARNER_HOT_PAGES_MB", 2048) << 20)
 }
 
 /// What the card's use stays under the budget by (`DARNER_HOT_PAGES_HEADROOM_MB`; 500).
 fn headroom() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
-    *N.get_or_init(|| env_u64("DARNER_HOT_PAGES_HEADROOM_MB", 500) << 20)
+    *N.get_or_init(|| env_u64("DARNER_HOT_PAGES_HEADROOM_MB", 2048) << 20)
 }
 
 /// Bytes a frame a page must be read to go to the card (`DARNER_HOT_PAGES_MIN_KB`; 16).

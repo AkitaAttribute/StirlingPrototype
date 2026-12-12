@@ -424,6 +424,17 @@ pub(crate) mod certificates {
                 mapping & 1 != 0 || version != self.version() { return; }
             let _one = self.serial.lock().unwrap_or_else(|e| e.into_inner());
             if version != self.version() { return; }
+            // Preserve adjoining proven intervals, but only within exactly
+            // the same producer and mapping epoch. Never bridge an unknown gap.
+            let (mut from,mut to)=(from,to);
+            let (old_from,old_to)=(self.from.load(Ordering::Relaxed),self.to.load(Ordering::Relaxed));
+            if self.seq.load(Ordering::Relaxed)!=0 &&
+                self.local.load(Ordering::Relaxed)==version.local &&
+                self.unknown.load(Ordering::Relaxed)==version.unknown &&
+                self.mapping.load(Ordering::Relaxed)==mapping &&
+                old_from<old_to && old_from<=to && from<=old_to {
+                from=from.min(old_from);to=to.max(old_to);
+            }
             self.seq.fetch_add(1, Ordering::AcqRel);
             self.from.store(from, Ordering::Relaxed);
             self.to.store(to, Ordering::Relaxed);
@@ -431,6 +442,42 @@ pub(crate) mod certificates {
             self.local.store(version.local, Ordering::Relaxed);
             self.unknown.store(version.unknown, Ordering::Relaxed);
             self.seq.fetch_add(1, Ordering::Release);
+        }
+    }
+    /// Resource-local range certificates: large windows often read a small
+    /// range repeatedly. Keep bounded slots, never infer a proof for another
+    /// range on a collision. The producer index owns invalidation.
+    #[derive(Default)]
+    pub(crate) struct RangeCertificates {
+        slots: OnceLock<Box<[OnceLock<Certificate>; 8]>>,
+    }
+    impl RangeCertificates {
+        pub(crate) fn get(&self, start:usize,end:usize,from:usize,to:usize)->Option<&Certificate> {
+            if from<start || to>end || !Certificate::eligible(from,to) { return None; }
+            let (a,b)=if Certificate::eligible(start,end) {(start,end)} else {
+                // Subscribe the aligned bucket if it covers this request;
+                // a straddling request uses an exact page span instead.
+                let first=(from/PAGE/MAX_PAGES)*MAX_PAGES*PAGE;
+                let last=first.saturating_add(MAX_PAGES*PAGE);
+                if to<=last {(start.max(first),end.min(last))}
+                else {(start.max(from/PAGE*PAGE),end.min(to.div_ceil(PAGE).saturating_mul(PAGE)))}
+            };
+            if !Certificate::eligible(a,b) { return None; }
+            let slots=self.slots.get_or_init(||Box::new(std::array::from_fn(|_|OnceLock::new())));
+            let key=(a/PAGE).wrapping_mul(0x9e3779b1) ^ (b.div_ceil(PAGE)).rotate_left(7);
+            // Aligned buckets share low address bits; probe all slots rather
+            // than losing every bucket that hashes to the same location.
+            for offset in 0..slots.len() {
+                let slot=&slots[(key.wrapping_add(offset))%slots.len()];
+                let cert=slot.get_or_init(||Certificate::new(a,b));
+                if cert.first==a/PAGE && cert.last==b.div_ceil(PAGE) { return Some(cert); }
+            }
+            None
+        }
+        pub(crate) fn invalidate(&self) {
+            if let Some(slots)=self.slots.get() {
+                for cert in slots.iter().filter_map(OnceLock::get) { cert.invalidate(); }
+            }
         }
     }
     impl Drop for Certificate {
@@ -446,8 +493,28 @@ pub(crate) mod certificates {
         }
     }
     #[cfg(test)]
+    static TEST_SERIAL: Mutex<()> = Mutex::new(());
+    #[cfg(test)]
+    #[test]
+    fn large_resource_subrange_proof_is_local_and_resettable() {
+        let _test=TEST_SERIAL.lock().unwrap();
+        let a=0x9234_0000usize;
+        let end=a+64*PAGE;
+        let cache=RangeCertificates::default();
+        let cert=cache.get(a,end,a+PAGE,a+2*PAGE).unwrap();
+        cert.publish(a+PAGE,a+2*PAGE,2,cert.version());
+        assert!(cert.current(a+PAGE,a+2*PAGE,2));
+        assert!(!cert.current(a+2*PAGE,a+3*PAGE,2));
+        invalidate_range(a+40*PAGE,1);
+        assert!(cert.current(a+PAGE,a+2*PAGE,2));
+        cache.invalidate();
+        assert!(!cert.current(a+PAGE,a+2*PAGE,2));
+        assert!(cache.get(a,end,a,end).is_none());
+    }
+    #[cfg(test)]
     #[test]
     fn producer_events_invalidate_only_overlapping_live_certificates() {
+        let _test=TEST_SERIAL.lock().unwrap();
         let base = 0x5432_0000usize;
         let a = Certificate::new(base, base+PAGE);
         let b = Certificate::new(base+PAGE, base+2*PAGE);

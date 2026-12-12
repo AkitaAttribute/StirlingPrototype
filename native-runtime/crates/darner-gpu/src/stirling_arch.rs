@@ -64,6 +64,12 @@ impl Admission {
     }
     pub(crate) fn observe(&mut self, current: usize, total: usize, cpu: f64,
         frame_ms: f64, draws: f64, urgent: usize) -> AdmissionDecision {
+        self.observe_deadline(current,total,cpu,frame_ms,draws,urgent,0.)
+    }
+    /// GPU starvation is time with no queued GPU work while the CPU prepares.
+    /// Do not throttle speculative recording solely because frames are slow.
+    pub(crate) fn observe_deadline(&mut self, current: usize, total: usize, cpu: f64,
+        frame_ms: f64, draws: f64, urgent: usize, starvation_ms: f64) -> AdmissionDecision {
         let current = current.clamp(1, total.max(1));
         if total == 0 || !cpu.is_finite() || !frame_ms.is_finite() ||
             !draws.is_finite() || frame_ms <= 0.0 || draws < 0.0 {
@@ -77,6 +83,11 @@ impl Admission {
         self.previous_draws = draws;
         // Urgent work is never restricted. Slow frames while urgent work is
         // queued indicate contention, so give it more CPU by removing speculation.
+        let starved = starvation_ms.is_finite() && starvation_ms >= 4.0 && starvation_ms >= frame_ms * 0.12;
+        if starved && frame_ms > 1000.0/30.0 && cpu < 85.0 {
+            self.quiet = 0;
+            return AdmissionDecision { lanes: total, idle_spin: false };
+        }
         let pressure = cpu >= 85.0 || (cpu >= 72.0 && slower && urgent != 0);
         let lanes = if pressure {
             self.quiet = 0;
@@ -91,7 +102,7 @@ impl Admission {
             self.quiet = 0;
             current
         };
-        AdmissionDecision { lanes, idle_spin: cpu < 75.0 && !slower }
+        AdmissionDecision { lanes, idle_spin: cpu < 75.0 && !slower && !starved && frame_ms <= 1000.0/30.0 }
     }
 }
 static ALLOW_IDLE_SPIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -125,6 +136,55 @@ impl RasterPacket {
         *entry = Some(words.len());
         false
     }
+}
+/// A reusable packet for consecutive, independent root state setters.
+/// No pointer or command list is cached. Only overwritten state before any
+/// observer is eliminated, and a different kind or constant offset is a
+/// boundary for that slot. Collisions merely lose an optimization.
+pub(crate) struct RootPacket { slots: [Option<(u64,usize)>; 32] }
+impl Default for RootPacket {
+    fn default()->Self { Self { slots:[None;32] } }
+}
+impl RootPacket {
+    pub(crate) fn clear(&mut self) { self.slots.fill(None); }
+    pub(crate) fn replace(&mut self, words:&mut [u64], stage:u64, op:u64, args:&[u64])->bool {
+        if !(2..=3).contains(&args.len()) { self.clear(); return false; }
+        let key=(args[0]<<1)|stage;
+        let entry=&mut self.slots[(key as usize)%32];
+        let header=op|((args.len() as u64)<<16);
+        if let Some((old,at))=*entry {
+            if old==key && words.get(at)==Some(&header) {
+                if let Some(dst)=words.get_mut(at+1..at+1+args.len()) {
+                    if dst[0]==args[0] && (args.len()==2 || dst[2]==args[2]) {
+                        dst.copy_from_slice(args);
+                        return true;
+                    }
+                }
+            }
+        }
+        *entry=Some((key,words.len()));
+        false
+    }
+}
+#[cfg(test)]
+#[test]
+fn root_packets_keep_last_value_without_crossing_boundaries() {
+    let mut p=RootPacket::default();
+    let mut w=Vec::new();
+    fn put(p:&mut RootPacket,w:&mut Vec<u64>,stage:u64,op:u64,args:&[u64]) {
+        if !p.replace(w,stage,op,args) { w.push(op|((args.len() as u64)<<16));w.extend_from_slice(args); }
+    }
+    put(&mut p,&mut w,0,7,&[0,10]);
+    put(&mut p,&mut w,1,8,&[0,20]);
+    put(&mut p,&mut w,0,7,&[0,30]);
+    assert_eq!(w.len(),6);assert_eq!(w[2],30);assert_eq!(w[5],20);
+    put(&mut p,&mut w,0,9,&[0,50,1]);
+    put(&mut p,&mut w,0,9,&[0,60,2]);
+    put(&mut p,&mut w,0,9,&[0,70,2]);
+    assert_eq!(w.len(),14);assert_eq!(w[12],70);
+    p.clear();
+    put(&mut p,&mut w,0,9,&[0,80,2]);
+    assert_eq!(w.len(),18);
 }
 /// One writer per 64 work items; no per-item atomic RMW or allocation.
 /// Classification remains exact: the caller supplies its authoritative predicate.
@@ -179,6 +239,14 @@ mod tests {
         assert_eq!(a.observe(6, 8, 65., 100., 9000., 0).lanes, 7);
         assert_eq!(a.observe(1, 8, 99., 80., 5000., 10).lanes, 1);
         assert!(!a.observe(1, 8, 99., 80., 5000., 10).idle_spin);
+    }
+    #[test]
+    fn starved_gpu_recovers_parallel_recording_even_with_urgent_work() {
+        let mut a=Admission::new();
+        assert_eq!(a.observe_deadline(2,8,56.,910.,9000.,152,304.),
+            AdmissionDecision { lanes:8,idle_spin:false });
+        assert_eq!(a.observe_deadline(8,8,98.,90.,9000.,152,30.).lanes,6);
+        assert!(!a.observe_deadline(6,8,65.,80.,9000.,0,0.).idle_spin);
     }
     #[test]
     fn deadline_queue_promotes_once_and_preserves_both_orders() {

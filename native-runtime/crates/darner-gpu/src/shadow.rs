@@ -89,7 +89,7 @@ pub(crate) struct Shadow {
     copied: Box<[AtomicU64]>,
     /// Resource identity owns its subscription; freed/reused addresses
     /// cannot inherit a prior resource's certificate.
-    clean_certificate: std::sync::OnceLock<crate::stirling_renderer::certificates::Certificate>,
+    clean_certificate: crate::stirling_renderer::certificates::RangeCertificates,
     /// Two ranges of title memory taken whole, the last one and the longest,
     /// and the asking after which each was ([`Shadow::copy_stale`]). A page
     /// a range holds in part cannot say so in `copied`. Written under
@@ -392,6 +392,20 @@ pub(crate) fn no_mirror() -> bool {
     })
 }
 
+/// A new wholly GPU-read-only local resource can skip the duplicate CPU
+/// mirror even when changed-dword sending is enabled. Keep the original
+/// opt-in policy for writable resources and never retire live mirrors here.
+fn adaptive_readonly_mirrors() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("STIRLING_READONLY_MIRRORS").is_none_or(|v| v!="0"))
+}
+fn wholly_gpu_readonly(start:u64,len:u64)->bool {
+    let Some(end)=start.checked_add(len) else { return false; };
+    if len==0 || !gpu_ro_skip() { return false; }
+    let all=GPU_READONLY.read().unwrap_or_else(|e|e.into_inner());
+    let i=all.partition_point(|&(_,b)|b<=start);
+    all.get(i).is_some_and(|&(a,b)|a<=start && end<=b)
+}
 /// Frames without a shader write after which a copy's mirror is let go
 /// again (`DARNER_NO_MIRROR_FRAMES`, 1800 unset).
 fn no_mirror_frames() -> u64 {
@@ -443,7 +457,7 @@ pub(crate) fn mirror_bytes() -> [u64; 3] {
 /// With [`no_mirror`]: at most once in 600 frames, beside the card's line,
 /// what the mirrors hold and what was let go.
 pub(crate) fn mirror_line() {
-    if !no_mirror() {
+    if !no_mirror() && !adaptive_readonly_mirrors() {
         return;
     }
     static LAST: AtomicU64 = AtomicU64::new(0);
@@ -8340,7 +8354,7 @@ impl Shadow {
             len,
             copy_lock: Mutex::new(()),
             copied: (0..pages as usize).map(|_| AtomicU64::new(0)).collect(),
-            clean_certificate: std::sync::OnceLock::new(),
+            clean_certificate: Default::default(),
             ranged_seq: AtomicU64::new(0),
             ranged: [const { (AtomicUsize::new(0), AtomicUsize::new(0), AtomicU64::new(0)) }; 2],
             memo: (0..if range_memo() && len > 4096 { MEMO_SLOTS } else { 0 })
@@ -8775,7 +8789,7 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
-        if let Some(cert) = self.clean_certificate.get() { cert.invalidate(); }
+        self.clean_certificate.invalidate();
         // Eager writers must consume an earlier GPU-owned page before
         // declaring another write against its CPU mirror.
         if crate::gpu_owned::has_any(){crate::gpu_owned::ensure_cpu_accessible(address,len);}
@@ -9736,8 +9750,8 @@ impl Shadow {
         use crate::stirling_renderer::certificates::{self, Certificate};
         let mapping = crate::watch::changes();
         let visible = !self.has_pending.load(Ordering::Acquire) &&
-            Certificate::eligible(start, end) && crate::watch::certificate_visible(from, to);
-        let proof = visible.then(|| self.clean_certificate.get_or_init(|| Certificate::new(start, end)));
+            Certificate::eligible(from, to) && crate::watch::certificate_visible(from, to);
+        let proof = if visible { self.clean_certificate.get(start,end,from,to) } else { None };
         if let Some(cert) = proof
             && cert.current(from, to, mapping)
             && !self.has_pending.load(Ordering::Acquire)
@@ -9890,7 +9904,7 @@ impl Shadow {
         {
             // With [`no_mirror`] a copy's mirror is let go and made again
             // under `copy_lock`: not in the middle of this copy.
-            let _lock = no_mirror().then(|| self.copy_lock.lock().unwrap_or_else(|e| e.into_inner()));
+            let _lock = (no_mirror() || self.mirrorless()).then(|| self.copy_lock.lock().unwrap_or_else(|e| e.into_inner()));
             self.copy(from, to);
         }
         #[cfg(feature = "diagnostics")]
@@ -10535,7 +10549,14 @@ impl Shadow {
         let Some(card) = &self.card else {
             return;
         };
-        if !self.mirror_droppable() || self.written() {
+        let readonly = adaptive_readonly_mirrors() && self.len >= (1<<20)
+            && self.place.is_none() && !self.mapped
+            && !card.system && card.arena==Arena::No && card.paged.is_none()
+            && card.staging.droppable().is_some() && crate::host::own_sends()
+            && !crate::host::upcheck::on()
+            && !self.changes_only.load(Ordering::Relaxed) && !self.left.load(Ordering::Relaxed)
+            && wholly_gpu_readonly(self.start,self.len);
+        if (!self.mirror_droppable() && !readonly) || self.written() {
             return;
         }
         let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -10561,7 +10582,7 @@ impl Shadow {
         };
         // `DARNER_PAGE_BUFFERS=3`: a window written straight in gets its mirror and two sides.
         self.end_direct();
-        if !no_mirror() {
+        if !no_mirror() && !adaptive_readonly_mirrors() {
             return;
         }
         card.nomirror.wrote.store(crate::frame::current().max(1), Ordering::SeqCst);
@@ -10654,7 +10675,7 @@ impl Shadow {
     /// refresh of each copies (and sends) it again. The caller holds
     /// `copy_lock`.
     fn forget_taken(&self) {
-        if let Some(cert) = self.clean_certificate.get() { cert.invalidate(); }
+        self.clean_certificate.invalidate();
         for stamp in self.copied.iter() {
             stamp.store(0, Ordering::Release);
         }
@@ -10668,7 +10689,7 @@ impl Shadow {
         }
         self.ranged_seq.store(seq + 2, Ordering::Release);
         // Also invalidate a certificate registered concurrently with reset.
-        if let Some(cert) = self.clean_certificate.get() { cert.invalidate(); }
+        self.clean_certificate.invalidate();
     }
 
     /// Whether the side shaders see is in the card's own memory: not a second side in the PC's
