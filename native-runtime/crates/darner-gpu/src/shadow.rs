@@ -1422,12 +1422,30 @@ fn window_card_most() -> u64 {
     }
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        let asked = std::env::var("DARNER_CARD_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        let budget = || crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
-        let mb = asked.unwrap_or_else(|| default_window_card_mb(budget()));
-        tracing::info!(window_card_mb = mb, asked = asked.is_some(), "card room for windows");
-        mb << 20
+        let requested = std::env::var("DARNER_CARD_WINDOWS_MB").ok();
+        let budget = crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
+        let mb = resolve_window_card_mb(requested.as_deref(), budget);
+        tracing::info!(window_card_mb = mb, requested = requested.as_deref().unwrap_or("default"),
+            vram_budget_mb = budget.map(|b| b >> 20), "card room for windows");
+        mb.saturating_mul(1 << 20)
     })
+}
+
+/// The launcher auto profile expands only the allocation ceiling, not the
+/// actual DXGI admission line. Existing render-target reservations, texture
+/// headroom, and per-allocation budget checks still decide whether placement
+/// is safe. In particular no live window is migrated or detached from its
+/// CPU mirror, so its ordinary synchronization rules remain in force.
+fn resolve_window_card_mb(requested: Option<&str>, budget: Option<u64>) -> u64 {
+    match requested.map(str::trim) {
+        Some("auto") => match budget.map(|b| b >> 20) {
+            Some(mb) if mb >= 20 * 1024 => (mb * 45 / 100).clamp(6144, 10240),
+            // Preserve the previous launch profile on smaller adapters.
+            _ => 6144,
+        },
+        Some(value) => value.parse().unwrap_or_else(|_| default_window_card_mb(budget)),
+        None => default_window_card_mb(budget),
+    }
 }
 
 /// The default of [`window_card_most`], in MiB, from the card's budget in
@@ -14322,6 +14340,20 @@ mod window_tests {
         assert_eq!(super::default_window_card_mb(Some(15450 << 20)), 2560);
         assert_eq!(super::default_window_card_mb(Some(20 * GIB)), 5120);
         assert_eq!(super::default_window_card_mb(Some(24 * GIB)), 5120);
+    }
+
+    #[test]
+    fn launcher_auto_windows_use_large_vram_without_changing_explicit_limits() {
+        use super::resolve_window_card_mb;
+        const MIB:u64=1<<20;
+        assert_eq!(resolve_window_card_mb(Some("auto"),Some(23558*MIB)),10240);
+        assert_eq!(resolve_window_card_mb(Some("auto"),Some(20480*MIB)),9216);
+        assert_eq!(resolve_window_card_mb(Some("auto"),Some(15450*MIB)),6144);
+        assert_eq!(resolve_window_card_mb(Some("auto"),None),6144);
+        assert_eq!(resolve_window_card_mb(Some("6144"),Some(23558*MIB)),6144);
+        assert_eq!(resolve_window_card_mb(Some("0"),Some(23558*MIB)),0);
+        assert_eq!(resolve_window_card_mb(None,Some(23558*MIB)),5120);
+        assert_eq!(resolve_window_card_mb(Some("bad"),Some(23558*MIB)),5120);
     }
 
     #[test]
