@@ -472,7 +472,7 @@ pub(crate) fn mirror_line() {
     let sent = NO_MIRROR_SENT.swap(0, Ordering::Relaxed);
     let frames = frame.saturating_sub(last).max(1) as f64;
     tracing::info!(
-        "CPU mirrors of copies in the card's memory (DARNER_NO_MIRROR=1): {} MB held ({} MB private, {} MB in files' views, \
+        "CPU mirrors of copies in the card's memory (mirror retention policy): {} MB held ({} MB private, {} MB in files' views, \
          less {} MB not kept now); since the start {releases} let go ({} MB), {revivals} made again for shader writes ({} MB); \
          {:.2} MB a frame sent up out of title memory",
         mb((private + file).saturating_sub(off)),
@@ -2112,7 +2112,9 @@ pub(crate) fn card_dirty(sent_as: u64) -> (Vec<(Arc<Shadow>, DirtyRanges)>, Vec<
             .map(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
                 let mut ranges = joined(std::mem::take(&mut *dirty));
-                if let Some(seen) = &c.seen {
+                if let Some(seen) = &c.seen
+                    && !shadow.mirrorless()
+                {
                     // SAFETY: the CPU's side, mapped for the card side's size.
                     unsafe { seen.sent(&ranges, shadow.data) };
                 }
@@ -10582,7 +10584,9 @@ impl Shadow {
         };
         // `DARNER_PAGE_BUFFERS=3`: a window written straight in gets its mirror and two sides.
         self.end_direct();
-        if !no_mirror() && !adaptive_readonly_mirrors() {
+        // Direct windows have their own commit-and-revive path above.
+        // Never try to access a still-uncommitted direct-window mirror.
+        if !no_mirror() && (!adaptive_readonly_mirrors() || card.paged.is_some()) {
             return;
         }
         card.nomirror.wrote.store(crate::frame::current().max(1), Ordering::SeqCst);
