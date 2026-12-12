@@ -370,6 +370,7 @@ static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
 static READY: Mutex<crate::stirling_arch::DeadlineQueue<Arc<Recording>>> = Mutex::new(crate::stirling_arch::DeadlineQueue::new());
 static WORK: Condvar = Condvar::new();
+static RESERVE_WORK: Condvar = Condvar::new();
 static LANE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static SPECULATIVE_LANES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
 static BASE_LANES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -390,7 +391,7 @@ pub(crate) fn cpu_window(cpu_ms: f64, wall_ms: f64, frame_ms: f64, draws: f64, s
         .observe(base,active,total,percent,frame_ms,draws,starvation_ms,ready.urgent_len());
     if active!=next_active {
         ACTIVE_LANES.store(next_active,Release);
-        WORK.notify_all();
+        RESERVE_WORK.notify_all();
         tracing::info!(target:"stirling::cpu_admission",active_lanes=next_active,base_lanes=base,total_lanes=total,
             cpu_percent=percent,frame_ms,starvation_ms,urgent=ready.urgent_len(),"urgent reserve recording capacity");
     }
@@ -413,10 +414,14 @@ pub(crate) fn cpu_window(cpu_ms: f64, wall_ms: f64, frame_ms: f64, draws: f64, s
 }
 
 fn wake_recorders(urgent: bool) {
-    if urgent || SPECULATIVE_LANES.load(Acquire) < LANE_COUNT.load(Acquire) {
+    let base=BASE_LANES.load(Acquire);
+    if urgent || SPECULATIVE_LANES.load(Acquire) < base {
         WORK.notify_all();
     } else {
         WORK.notify_one();
+    }
+    if urgent && ACTIVE_LANES.load(Acquire)>base {
+        RESERVE_WORK.notify_all();
     }
 }
 /// The recordings begun, for [`Front::bound`] (some are gone).
@@ -501,7 +506,7 @@ impl Recording {
     fn promote_waiter(&self) {
         if !self.urgent.swap(true, std::sync::atomic::Ordering::AcqRel) {
             held(&READY).promote(|r| r.urgent.load(Acquire));
-            WORK.notify_all();
+            wake_recorders(true);
         }
     }
     /// The list of ours it went to (null: it was never begun).
@@ -699,7 +704,10 @@ fn start() {
                         } else { None };
                         match work {
                             Some(r) => break r,
-                            None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
+                            None => {
+                                let cv=if i<threads { &WORK } else { &RESERVE_WORK };
+                                ready=cv.wait(ready).unwrap_or_else(|e|e.into_inner());
+                            }
                         }
                     }
                 };
@@ -722,6 +730,7 @@ fn start() {
     LANE_COUNT.store(started, Release);
     SPECULATIVE_LANES.store(base, Release);
     WORK.notify_all();
+    RESERVE_WORK.notify_all();
     tracing::info!(threads=base, reserve=started-base, "list calls are written down and translated by threads of ours (DARNER_THIN=1)");
 }
 
@@ -748,7 +757,7 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
         })
         .collect();
     held(&READY).promote(|r| r.urgent.load(Acquire));
-    WORK.notify_all();
+    wake_recorders(true);
     recordings
 }
 
