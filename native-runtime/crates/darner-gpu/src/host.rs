@@ -12026,7 +12026,14 @@ impl Host {
         let mut spans_prepared = crate::watch::once();
         if spans_prepared {
             let began = std::time::Instant::now();
-            batch.copy_spans_parallel(runs);
+            static PARALLEL: OnceLock<bool> = OnceLock::new();
+            if *PARALLEL.get_or_init(||std::env::var_os("STIRLING_PARALLEL_SPANS").is_some_and(|v|v=="1")) {
+                batch.copy_spans_parallel(runs);
+            } else {
+                // The measured snapshot/merge overhead exceeded the saved
+                // time. Use the original single ordered pass by default.
+                batch.copy_spans(runs);
+            }
             PRELOCK_PLAN_NS.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         next("submit: the submission lock");

@@ -250,7 +250,7 @@ impl Front {
         // Fold overwritten root setters only within a contiguous root packet.
         // Calls are pure guest state changes; every observer and variable
         // length constant update closes the packet.
-        if binding_journal() && !self.here {
+        if binding_journal() && coalesce() && root_packets() && !self.here {
             let stage=match op {
                 n if n==Plain::COMPUTE_TABLE as u64 || n==Plain::COMPUTE_VIEW as u64 || n==Plain::COMPUTE_CONSTANT as u64=>Some(0),
                 n if n==Plain::GRAPHICS_TABLE as u64 || n==Plain::GRAPHICS_VIEW as u64 || n==Plain::GRAPHICS_CONSTANT as u64=>Some(1),
@@ -372,6 +372,8 @@ static READY: Mutex<crate::stirling_arch::DeadlineQueue<Arc<Recording>>> = Mutex
 static WORK: Condvar = Condvar::new();
 static LANE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static SPECULATIVE_LANES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+static BASE_LANES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ACTIVE_LANES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
 
 /// The measured process utilization controls speculative work admission.
 pub(crate) fn cpu_window(cpu_ms: f64, wall_ms: f64, frame_ms: f64, draws: f64, starvation_ms: f64) {
@@ -380,11 +382,23 @@ pub(crate) fn cpu_window(cpu_ms: f64, wall_ms: f64, frame_ms: f64, draws: f64, s
     let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
     let percent = 100.0 * cpu_ms / (wall_ms * logical as f64);
     let ready = held(&READY);
+    let base=BASE_LANES.load(Acquire);
+    if base==0 { return; }
+    static RESERVE: Mutex<Option<crate::stirling_arch::ReserveAdmission>> = Mutex::new(None);
+    let active=ACTIVE_LANES.load(Acquire);
+    let next_active=held(&RESERVE).get_or_insert_with(Default::default)
+        .observe(base,active,total,percent,frame_ms,draws,starvation_ms,ready.urgent_len());
+    if active!=next_active {
+        ACTIVE_LANES.store(next_active,Release);
+        WORK.notify_all();
+        tracing::info!(target:"stirling::cpu_admission",active_lanes=next_active,base_lanes=base,total_lanes=total,
+            cpu_percent=percent,frame_ms,starvation_ms,urgent=ready.urgent_len(),"urgent reserve recording capacity");
+    }
     let previous = SPECULATIVE_LANES.load(Acquire);
     static CONTROL: Mutex<crate::stirling_arch::Admission> =
         Mutex::new(crate::stirling_arch::Admission::new());
     let decision = CONTROL.lock().unwrap_or_else(|e| e.into_inner())
-        .observe_deadline(previous, total, percent, frame_ms, draws, ready.urgent_len(), starvation_ms);
+        .observe_deadline(previous, base, percent, frame_ms, draws, ready.urgent_len(), starvation_ms);
     crate::stirling_arch::set_idle_spin_allowed(decision.idle_spin);
     let next = decision.lanes;
     if next != previous {
@@ -661,9 +675,17 @@ fn start() {
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(default_threads)
         .clamp(1, 32);
+    // DARNER_THIN_THREADS remains the normal lane count. Reserve threads
+    // sleep unless live frame feedback demonstrates an improvement.
+    let logical=std::thread::available_parallelism().map_or(threads,|n|n.get());
+    let reserve=std::env::var("STIRLING_RESERVE_THREADS").ok().and_then(|v|v.parse::<usize>().ok())
+        .unwrap_or(logical.saturating_sub(threads+2).min(logical/4)).min(32-threads);
+    let pool=threads+reserve;
+    BASE_LANES.store(threads,Release);
+    ACTIVE_LANES.store(threads,Release);
     SPECULATIVE_LANES.store(threads, Release);
     let mut started = 0;
-    for _ in 0..threads {
+    for _ in 0..pool {
         let i = started;
         let worker = move || {
             crate::cores::keep_list_worker("darner-list");
@@ -672,7 +694,10 @@ fn start() {
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
-                        match ready.pop_admitted(i < SPECULATIVE_LANES.load(Acquire)) {
+                        let work=if i<ACTIVE_LANES.load(Acquire) {
+                            ready.pop_admitted(i < SPECULATIVE_LANES.load(Acquire))
+                        } else { None };
+                        match work {
                             Some(r) => break r,
                             None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
                         }
@@ -691,9 +716,13 @@ fn start() {
         }
     }
     if started == 0 { crate::host::fail(format_args!("no list translation workers could start")); }
+    let base=started.min(threads);
+    BASE_LANES.store(base,Release);
+    ACTIVE_LANES.store(base,Release);
     LANE_COUNT.store(started, Release);
-    SPECULATIVE_LANES.store(started, Release);
-    tracing::info!(threads=started, "list calls are written down and translated by threads of ours (DARNER_THIN=1)");
+    SPECULATIVE_LANES.store(base, Release);
+    WORK.notify_all();
+    tracing::info!(threads=base, reserve=started-base, "list calls are written down and translated by threads of ours (DARNER_THIN=1)");
 }
 
 /// The recordings of submitted lists, in order (one that was not begun is left
@@ -792,7 +821,14 @@ impl Word for f32 {
 /// stream (`DARNER_THIN_COALESCE=1`, off by default).
 fn coalesce() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_THIN_COALESCE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_THIN_COALESCE").is_some_and(|v| v == "1"))
+}
+
+/// Experimental overwrite folding is separate from the original repeat
+/// removal. Keep it disabled unless both switches explicitly request it.
+fn root_packets()->bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("STIRLING_ROOT_PACKETS").is_some_and(|v|v=="1"))
 }
 
 /// Diagnostic comparison on the same executable. No shader ABI changes.
