@@ -101,6 +101,9 @@ jobs:
       - name: Verify minimal root constant spans and recording invalidation
         working-directory: native-runtime
         run: cargo +stable test --release --locked --target x86_64-pc-windows-msvc -p darner-gpu --lib root_args::tests -- --nocapture
+      - name: Verify exact shader diamond optimization
+        working-directory: native-runtime
+        run: cargo +stable test --release --locked --target x86_64-pc-windows-msvc -p darner-shader --lib pure_diamond_select_preserves_phi_and_rejects_effects -- --nocapture
       - name: Verify and stage executable
         shell: pwsh
         run: |

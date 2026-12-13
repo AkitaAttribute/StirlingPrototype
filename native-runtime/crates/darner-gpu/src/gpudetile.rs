@@ -351,6 +351,44 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, d: &Detiler, raw: &ID3D12
     }
 }
 
+/// Distinct live staging outputs can share their transition waves. The
+/// existing per-buffer path handles any duplicate physical resource.
+pub(crate) fn record_batch(list:&ID3D12GraphicsCommandList,d:&Detiler,
+    jobs:&[(&ID3D12Resource,&ID3D12Resource,&[Job])]) {
+    if jobs.is_empty(){return;}
+    use windows::core::Interface;
+    use crate::host::transition;
+    let mut distinct=std::collections::HashSet::with_capacity(jobs.len());
+    if jobs.len()==1 || !jobs.iter().all(|(_,linear,_)|distinct.insert(linear.as_raw() as usize)){
+        for &(raw,linear,work) in jobs{record(list,d,raw,linear,work);}
+        return;
+    }
+    let before:Vec<_>=jobs.iter().map(|(_,linear,_)|transition(linear,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)).collect();
+    let after:Vec<_>=jobs.iter().map(|(_,linear,_)|transition(linear,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON)).collect();
+    // No staging output aliases another live output. No copies or graphics
+    // commands are moved across this wave; both transitions remain present.
+    unsafe{
+        crate::barstat::rb(list,&before);
+        list.SetComputeRootSignature(&d.root);
+        list.SetPipelineState(&d.pso);
+        for &(raw,linear,work) in jobs{
+            list.SetComputeRootShaderResourceView(1,raw.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(2,linear.GetGPUVirtualAddress());
+            for job in work{
+                list.SetComputeRoot32BitConstants(0,CONSTANTS as u32,job.constants.as_ptr().cast(),0);
+                list.Dispatch(job.groups[0],job.groups[1],job.groups[2]);
+            }
+        }
+        crate::barstat::rb(list,&after);
+    }
+    static SAVED:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+    let n=2*(jobs.len() as u64-1);
+    let old=SAVED.fetch_add(n,std::sync::atomic::Ordering::Relaxed);
+    if old==0 || old/4096!=(old+n)/4096{
+        tracing::info!(target:"stirling::detile",barrier_calls_saved=old+n,"independent upload detile waves");
+    }
+}
+
 /// Since the last frame-rate line: textures detiled on the card, their
 /// dispatches, the bytes the PC copied into staging buffers whole for
 /// them, and the microseconds that copying took; textures whose staging

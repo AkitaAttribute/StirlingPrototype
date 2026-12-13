@@ -11,15 +11,43 @@ struct Tables{frame:u64,keys:HashMap<TableKey,u64>}
 static TABLES:OnceLock<Mutex<Tables>>=OnceLock::new();
 static NEXT:AtomicU64=AtomicU64::new(1);
 #[derive(Default)]
-pub(crate) struct LocalTables{keys:HashMap<Vec<[u32;3]>,u64>}
+pub(crate) struct LocalTables{
+    keys:HashMap<std::sync::Arc<[[u32;3]]>,u64>,
+    last:Option<(std::sync::Arc<[[u32;3]]>,u64)>,
+}
 impl LocalTables{
-    pub(crate) fn clear(&mut self){self.keys.clear();}
+    pub(crate) fn clear(&mut self){self.keys.clear();self.last=None;}
     pub(crate) fn identity(&mut self,words:&[[u32;3]])->u64{
-        if let Some(&id)=self.keys.get(words){return id;}
+        // Exact standing-table match: no hash lookup, allocation or copy.
+        // Mapping/shadow epochs remain in the caller's virtual-table key.
+        if let Some((key,id))=&self.last {
+            if key.as_ref()==words {return *id;}
+        }
+        if let Some((key,&id))=self.keys.get_key_value(words){
+            self.last=Some((key.clone(),id));
+            return id;
+        }
         let id=NEXT.fetch_add(1,Ordering::Relaxed);
-        if self.keys.len()<32768 && words.len()<=4096{self.keys.insert(words.to_vec(),id);}
+        if self.keys.len()<32768 && words.len()<=4096{
+            let key:std::sync::Arc<[[u32;3]]>=std::sync::Arc::from(words);
+            self.keys.insert(key.clone(),id);
+            self.last=Some((key,id));
+        }
         id
     }
+}
+#[cfg(test)]
+#[test]
+fn standing_table_identity_retains_exact_epoch_and_record_checks(){
+    let mut cache=LocalTables::default();
+    let a=[[1,2,3],[4,5,6]];
+    let b=[[1,2,3],[4,5,7]];
+    let id=cache.identity(&a);
+    assert_eq!(cache.identity(&a),id);
+    assert_ne!(cache.identity(&b),id);
+    assert_eq!(cache.identity(&a),id);
+    cache.clear();
+    assert_ne!(cache.identity(&a),id);
 }
 pub(crate) fn table_identity(frame:u64,mapping:u64,words:Vec<[u32;3]>)->u64{
     let mut t=TABLES.get_or_init(||Mutex::new(Tables::default())).lock().unwrap_or_else(|e|e.into_inner());

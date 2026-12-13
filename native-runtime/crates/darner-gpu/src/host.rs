@@ -9478,21 +9478,20 @@ impl Host {
     }
 
     fn execute_submission_lists(&self, lists: &[Option<ID3D12CommandList>]) {
-        let mut start = 0;
-        for (i, item) in lists.iter().enumerate() {
-            if item.as_ref().is_some_and(|l| unsafe { l.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE) {
-                if start < i {
-                    before_send(&self.queue);
-                    unsafe { self.queue.ExecuteCommandLists(&lists[start..i]); }
-                }
-                let lane = self.compute_lane().unwrap_or_else(|| fail(format_args!("compute list has no native compute queue")));
-                lane.submit(&self.queue, &lists[i..i+1]).unwrap_or_else(|e| fail(format_args!("native compute handoff failed: {e}")));
-                start = i+1;
+        let is_compute=|item:&Option<ID3D12CommandList>|item.as_ref().is_some_and(|l|unsafe{l.GetType()}==D3D12_COMMAND_LIST_TYPE_COMPUTE);
+        let mut start=0;
+        while start<lists.len(){
+            let compute=is_compute(&lists[start]);
+            let mut end=start+1;
+            while end<lists.len() && is_compute(&lists[end])==compute{end+=1;}
+            if compute{
+                let lane=self.compute_lane().unwrap_or_else(||fail(format_args!("compute list has no native compute queue")));
+                lane.submit(&self.queue,&lists[start..end]).unwrap_or_else(|e|fail(format_args!("native compute handoff failed: {e}")));
+            }else{
+                before_send(&self.queue);
+                unsafe{self.queue.ExecuteCommandLists(&lists[start..end]);}
             }
-        }
-        if start < lists.len() {
-            before_send(&self.queue);
-            unsafe { self.queue.ExecuteCommandLists(&lists[start..]); }
+            start=end;
         }
     }
 
@@ -14650,9 +14649,10 @@ impl HostList {
                     record_twin_copy(list, &depth.texture, twin, *colour);
                 }
                 // Buffers only: detile before any prelude texture copy reads them.
-                for (upload, _) in &plan.uploads {
-                    upload.staging().record_detile(list, plan.submission);
-                }
+                // Hold staging references until all dispatches and both
+                // transition waves are recorded in this prelude.
+                let upload_stagings:Vec<_>=plan.uploads.iter().map(|(upload,_)|upload.staging()).collect();
+                crate::texture::Staging::record_detile_batch(upload_stagings.iter().map(|s|s.as_ref()),list,plan.submission);
                 for (upload, _) in &plan.uploads {
                     upload.record(list);
                 }
@@ -14663,9 +14663,7 @@ impl HostList {
                     crate::alias_rt::record_activation(list, &copy.texture, copy.flags(), *state, true, *init);
                 }
                 // Buffers only: the textures' states above are not touched.
-                for staging in &plan.detiles {
-                    staging.record_detile(list, plan.submission);
-                }
+                crate::texture::Staging::record_detile_batch(plan.detiles.iter().map(|s|s.as_ref()),list,plan.submission);
                 crate::cardmeter::end(list, timed);
                 list.Close()
             })

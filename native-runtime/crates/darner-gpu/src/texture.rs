@@ -113,6 +113,7 @@ struct Gpu {
     linear: ID3D12Resource,
     /// Its pool size ([`linear_buffer`]; 0: not pooled).
     pooled: u64,
+    _permit: crate::stirling_arch::BytePermit<'static>,
     raw: crate::gpudetile::Raw,
     jobs: Vec<crate::gpudetile::Job>,
     /// The submission whose prelude last recorded the detiling (one
@@ -127,6 +128,22 @@ static SPARE_LINEAR: Mutex<(std::collections::BTreeMap<u64, Vec<SpareLinear>>, u
 
 const LINEAR_ITEM_MOST: u64 = 64 << 20;
 const LINEAR_POOL_MOST: u64 = 256 << 20;
+static LIVE_LINEAR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn linear_permit(total: u64) -> Option<crate::stirling_arch::BytePermit<'static>> {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let limit=*LIMIT.get_or_init(||std::env::var("STIRLING_DETILE_LIVE_MB").ok()
+        .and_then(|v|v.parse::<u64>().ok()).unwrap_or(1024).clamp(64,4096)<<20);
+    let class=total.max(64<<10).checked_next_power_of_two()?;
+    let bytes=if class>LINEAR_ITEM_MOST{total}else{class};
+    let got=crate::stirling_arch::BytePermit::take(&LIVE_LINEAR,bytes,limit);
+    if got.is_none(){
+        static FALLBACK:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+        let n=FALLBACK.fetch_add(1,std::sync::atomic::Ordering::Relaxed)+1;
+        if n.is_power_of_two(){tracing::info!(target:"stirling::detile",fallback=n,limit,"bounded detile allocation; using exact CPU path");}
+    }
+    got
+}
 
 struct SpareLinear(ID3D12Resource);
 // SAFETY: a device-local buffer only lists name.
@@ -3134,6 +3151,25 @@ impl Staging {
         true
     }
 
+    /// Batch only detiles belonging to one prelude phase. All original
+    /// submission claims and retry invalidation remain in force.
+    pub(crate) fn record_detile_batch<'a>(
+        stagings: impl IntoIterator<Item=&'a Staging>,
+        list:&ID3D12GraphicsCommandList, submission:u64,
+    ) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(detiler)=crate::gpudetile::detiler() else{return};
+        let mut jobs=Vec::new();
+        for staging in stagings {
+            let Some(gpu)=&staging.gpu else{continue};
+            if gpu.recorded.swap(submission,Relaxed)==submission{continue;}
+            jobs.push((&staging.buffer,&gpu.linear,gpu.jobs.as_slice()));
+            crate::gpudetile::STATS[0].fetch_add(1,Relaxed);
+            crate::gpudetile::STATS[1].fetch_add(gpu.jobs.len() as u64,Relaxed);
+        }
+        crate::gpudetile::record_batch(list,detiler,&jobs);
+    }
+
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -3736,11 +3772,15 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     let gpu = if first == 0 && level0 == 0 && crate::gpudetile::on() && crate::gpudetile::detiler().is_some() {
         let raw = crate::gpudetile::raw_layout(&layout);
         let jobs = crate::gpudetile::jobs(&layout, &footprints, &rows, mips, &raw);
-        let linear = jobs.as_ref().and_then(|_| linear_buffer(host, total));
+        let linear = jobs.as_ref().and_then(|_| {
+            let permit=linear_permit(total)?;
+            let (linear,pooled)=linear_buffer(host,total)?;
+            Some((linear,pooled,permit))
+        });
         match (jobs, linear) {
-            (Some(jobs), Some((linear, pooled))) => {
+            (Some(jobs), Some((linear, pooled, permit))) => {
                 crate::gpudetile::STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Some(Gpu { linear, pooled, raw, jobs, recorded: std::sync::atomic::AtomicU64::new(0) })
+                Some(Gpu { linear, pooled, _permit:permit, raw, jobs, recorded: std::sync::atomic::AtomicU64::new(0) })
             }
             _ => {
                 crate::gpudetile::STATS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);

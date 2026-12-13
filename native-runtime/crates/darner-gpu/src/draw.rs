@@ -6749,20 +6749,21 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let hash_started = std::time::Instant::now();
             let mapping=crate::watch::changes();
-            let words:Vec<_>=(0..n).map(|k|{
+            let mut words:Vec<_>=(0..n).map(|k|{
                 let at=table+u64::from(k)*32;
                 unsafe{(at as *const [u32;3]).read_unaligned()}
             }).collect();
             let virtual_table = self.stirling_virtual_allowed;
             let shadow_gen = crate::shadow::changes();
-            let mut identity_words = words.clone();
+            // Only virtual tables include generation sentinels. Nonvirtual
+            // tables retain their original words for cross-list sharing.
             if virtual_table {
                 // Distinct mappings and backing generations never reuse old
                 // physical slots, including when the guest record is unchanged.
-                identity_words.push([0x56544231, mapping as u32, (mapping >> 32) as u32]);
-                identity_words.push([0x53484431, shadow_gen as u32, (shadow_gen >> 32) as u32]);
+                words.push([0x56544231, mapping as u32, (mapping >> 32) as u32]);
+                words.push([0x53484431, shadow_gen as u32, (shadow_gen >> 32) as u32]);
             }
-            let key=(table,n,self.stirling_local_tables.identity(&identity_words));
+            let key=(table,n,self.stirling_local_tables.identity(&words));
             #[cfg(feature = "diagnostics")]
             {
                 crate::copystat::add(crate::copystat::C::HashNs, hash_started.elapsed().as_nanos() as u64);
