@@ -2771,6 +2771,9 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         ("DARNER_PROCESS_PRIORITY", "normal"),
         ("DARNER_PIPELINE_WORKERS", "4"),
         ("DARNER_PIPELINE_ASKED_WORKERS", "0"),
+        // Reserve existing compiler capacity for the live frame, not speculative prefetch.
+        ("DARNER_PIPELINE_KEEP_FREE", "1"),
+        ("DARNER_COMPUTE_KEEP", "1"),
         ("DARNER_PIPELINE_BOOST", "1"),
         ("DARNER_PRELOAD_JOBS", "6"),
         ("DARNER_WARM_LIBRARY_THREADS", "4"),
