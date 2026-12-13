@@ -483,7 +483,6 @@ impl Module {
                         // become empty trampolines for `simplify_cfg`.
                         self.drop_dead_insts();
                     }
-                    if passes & DEAD != 0 { changed |= self.fold_small_pure_diamond(); }
                     changed |= self.simplify_cfg();
                 }
                 if passes & LICM != 0 {
@@ -3370,60 +3369,6 @@ impl Module {
         true
     }
 
-    /// Convert a strictly two-predecessor join of tiny pure integer arms
-    /// into selects. Never speculate loads, calls, wave/quad ops, division,
-    /// shifts, floating arithmetic or side effects. This conservative
-    /// variant of the VODKA diamond optimization retains original SSA IDs.
-    fn fold_small_pure_diamond(&mut self)->bool {
-        let reached=self.reached();
-        let mut preds=vec![0usize;self.blocks.len()];
-        for (b,blk) in self.blocks.iter().enumerate(){
-            if reached[b]{for &s in successors(blk.term).iter(){preds[s]+=1;}}
-        }
-        for entry in 0..self.blocks.len(){
-            if !reached[entry]{continue;}
-            let Some(Term::CondBr(cond,t,f))=self.blocks[entry].term else{continue};
-            if t==f || t==0 || f==0 || t==entry || f==entry || preds[t]!=1 || preds[f]!=1 {continue;}
-            let Some(Term::Br(join))=self.blocks[t].term else{continue};
-            if join==0 || join==entry || join==t || join==f || preds[join]!=2
-                || !matches!(self.blocks[f].term,Some(Term::Br(x)) if x==join)
-                || !self.blocks[t].phis.is_empty() || !self.blocks[f].phis.is_empty()
-                || self.blocks[join].phis.is_empty(){continue;}
-            let pure=|id:u32|matches!(self.types[self.insts[id as usize].ty.0 as usize],TypeDef::Int(_))
-                && matches!(&self.insts[id as usize].op,
-                    Op::Extract(..)|Op::Cmp(..)|Op::Select(..)|
-                    Op::Bin(Bin::Add|Bin::Sub|Bin::Mul|Bin::And|Bin::Or|Bin::Xor,..));
-            let tb=&self.blocks[t].body;
-            let fb=&self.blocks[f].body;
-            if tb.len()+fb.len()>4 || !tb.iter().chain(fb).all(|&id|pure(id)){continue;}
-            // Only join phis with exactly one value from each of these arms.
-            let mut pairs=Vec::new();
-            for &id in &self.blocks[join].phis{
-                let inst=&self.insts[id as usize];
-                let Op::Phi(incoming)=&inst.op else{break};
-                if incoming.len()!=2 || !matches!(self.types[inst.ty.0 as usize],TypeDef::Int(_)){break;}
-                let Some(&(vt,_))=incoming.iter().find(|&&(_,b)|b==t) else{break};
-                let Some(&(vf,_))=incoming.iter().find(|&&(_,b)|b==f) else{break};
-                pairs.push((id,vt,vf));
-            }
-            if pairs.len()!=self.blocks[join].phis.len(){continue;}
-            let t_body=std::mem::take(&mut self.blocks[t].body);
-            let f_body=std::mem::take(&mut self.blocks[f].body);
-            self.blocks[t].term=None;
-            self.blocks[f].term=None;
-            self.blocks[entry].body.extend(t_body);
-            self.blocks[entry].body.extend(f_body);
-            self.blocks[join].phis.clear();
-            for (id,vt,vf) in pairs{
-                self.insts[id as usize].op=Op::Select(cond,vt,vf);
-                self.blocks[entry].body.push(id);
-            }
-            self.blocks[entry].term=Some(Term::Br(join));
-            return true;
-        }
-        false
-    }
-
     /// [`FOLD`]: simplifies the reachable CFG by folding same-target
     /// conditional branches (`CondBr(_, t, t)` -> `Br(t)`), threading empty
     /// phi-free trampolines into phi-free targets, and coalescing
@@ -4150,29 +4095,6 @@ mod tests {
             then,
             other,
             join,
-        }
-    }
-
-    #[test]
-    fn pure_diamond_select_preserves_phi_and_rejects_effects(){
-        for effectful in [false,true]{
-            let Diamond{k:Kit{mut m,b,writes,..},x,y,c,then,other,join}=diamond();
-            let a=m.bin(then,Bin::Add,x,y);
-            let z=m.bin(other,Bin::Xor,x,y);
-            if effectful{m.call(then,writes,vec![a,y]);}
-            let ty=m.int(32);
-            let p=m.phi(join,ty);
-            m.set_phi(p,vec![(a,then),(z,other)]);
-            m.call(join,writes,vec![p,y]);
-            assert_eq!(m.fold_small_pure_diamond(),!effectful);
-            if !effectful{
-                let V::Inst(id)=p else{panic!("phi")};
-                assert!(matches!(m.insts[id as usize].op,Op::Select(cc,tt,ff) if cc==c && tt==a && ff==z));
-                assert!(matches!(m.blocks[b].term,Some(Term::Br(j)) if j==join));
-                assert!(m.blocks[join].phis.is_empty());
-                assert_eq!(m.reached().iter().filter(|&&r|r).count(),2);
-            }
-            m.write();
         }
     }
 
