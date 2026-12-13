@@ -104,6 +104,12 @@ jobs:
       - name: Verify exact shader diamond optimization
         working-directory: native-runtime
         run: cargo +stable test --release --locked --target x86_64-pc-windows-msvc -p darner-shader --lib pure_diamond_select_preserves_phi_and_rejects_effects -- --nocapture
+      - name: Verify actual batched detile GPU output
+        working-directory: native-runtime
+        run: cargo +stable test --release --locked --target x86_64-pc-windows-msvc -p darner-gpu --lib batched_detile_waves_match_cpu_on_distinct_outputs -- --nocapture
+      - name: Verify native compute handoff
+        working-directory: native-runtime
+        run: cargo +stable test --release --locked --target x86_64-pc-windows-msvc -p darner-gpu --lib native_compute_lane_completes_gpu_ordered_handoffs -- --nocapture
       - name: Verify and stage executable
         shell: pwsh
         run: |

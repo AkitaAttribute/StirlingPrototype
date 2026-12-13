@@ -3158,6 +3158,8 @@ impl Staging {
         list:&ID3D12GraphicsCommandList, submission:u64,
     ) {
         use std::sync::atomic::Ordering::Relaxed;
+        let mut stagings=stagings.into_iter().filter(|s|s.gpu.is_some()).peekable();
+        if stagings.peek().is_none(){return;}
         let Some(detiler)=crate::gpudetile::detiler() else{return};
         let mut jobs=Vec::new();
         for staging in stagings {

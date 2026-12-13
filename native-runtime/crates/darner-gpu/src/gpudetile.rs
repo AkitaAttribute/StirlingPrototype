@@ -506,6 +506,10 @@ mod tests {
     /// pseudo-random tiled bytes; `held` as the mask of held levels (the
     /// CPU's zeros for the others, as `Staging::detile` writes them).
     fn both(rig: &mut Rig, d: &Detiler, case: &Case, held: u32) -> bool {
+        compare_detile(rig,d,case,held,false)
+    }
+
+    fn compare_detile(rig: &mut Rig, d: &Detiler, case: &Case, held: u32, batched: bool) -> bool {
         let texture = Texture::new(&TextureDesc {
             dimension: case.dimension,
             width: case.width,
@@ -575,11 +579,25 @@ mod tests {
         }
         let linear = rig.buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, total);
         let back = rig.buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, total);
+        let second=batched.then(||rig.buffer(D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON,total));
+        let back2=batched.then(||rig.buffer(D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_FLAG_NONE,D3D12_RESOURCE_STATE_COPY_DEST,total));
         rig.run(|list| {
-            record(list, d, &upload, &linear, &jobs);
-            // SAFETY: an open list; the buffers outlive the run. The linear
-            // buffer is promoted to the copy source state by the copy.
-            unsafe { list.CopyBufferRegion(&back, 0, &linear, 0, total) };
+            if let Some(second)=&second{
+                record_batch(list,d,&[(&upload,&linear,&jobs),(&upload,second,&jobs)]);
+            }else{record(list, d, &upload, &linear, &jobs);}
+            // SAFETY: an open list; all buffers outlive the run. The linear
+            // buffers are promoted to copy source state by the copies.
+            unsafe {
+                list.CopyBufferRegion(&back, 0, &linear, 0, total);
+                if let (Some(second),Some(back2))=(&second,&back2){
+                    list.CopyBufferRegion(back2,0,second,0,total);
+                }
+            };
+        });
+        let card2=back2.as_ref().map(|b| {
+            let read=map(b);
+            // SAFETY: completed readback of total bytes, held below.
+            unsafe{std::slice::from_raw_parts(read.cast_const(),total as usize)}
         });
         let read = map(&back);
         // SAFETY: the read-back buffer holds `total` bytes the list wrote.
@@ -596,7 +614,7 @@ mod tests {
                 for y in 0..m.height as usize {
                     let at = footprint.Offset as usize + z * f.RowPitch as usize * r as usize + y * f.RowPitch as usize;
                     let own = m.width as usize * n;
-                    if cpu[at..at + own] != card[at..at + own] {
+                    if cpu[at..at + own] != card[at..at + own] || card2.is_some_and(|c|cpu[at..at+own]!=c[at..at+own]) {
                         if same {
                             eprintln!(
                                 "{:?} {}x{}x{} {:?}: subresource {i} (mip {mip}) row {y} depth {z} differs",
@@ -652,6 +670,15 @@ mod tests {
         all &= both(&mut rig, &d, &cases[1], !0b10);
         all &= both(&mut rig, &d, &cases[4], !0b1);
         assert!(all, "the card's detiling differs from the CPU's (see above)");
+    }
+
+    #[test]
+    fn batched_detile_waves_match_cpu_on_distinct_outputs(){
+        let mut rig=Rig::new().expect("WARP adapter required for batched detile regression");
+        let d=make(&rig.device).expect("detile shader compiles");
+        let case=Case{dimension:Dimension::Tex2d,width:129,height:65,depth:1,mips:8,
+            format:DXGI_FORMAT_R8G8B8A8_UNORM,swizzle:Swizzle::SW_4KB_S};
+        assert!(compare_detile(&mut rig,&d,&case,!0b10,true));
     }
 
     /// The costs this replaces, on this PC (run alone, in release:
