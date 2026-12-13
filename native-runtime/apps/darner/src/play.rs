@@ -2798,9 +2798,10 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         // Choose the window placement cap using the live DXGI budget, not
         // a fixed 6 GiB ceiling on 24 GiB and larger adapters.
         ("DARNER_CARD_WINDOWS_MB", "auto"),
-        // Narrow only the host's placed-buffer copy synchronization.
-        // Guest-wide barriers and pipeline sync retain conservative ordering.
-        ("DARNER_NARROW_BARRIERS", "place"),
+        // The e2a9e843 gameplay capture showed intermittent indoor lighting
+        // corruption. Restore the full placed-copy ordering independently of
+        // exact readback batching and expanded device-local window residency.
+        ("DARNER_NARROW_BARRIERS", "0"),
         ("DARNER_CARD_WINDOWS_PERCENT", "88"),
         ("DARNER_CARD_ALL", "0"),
         ("DARNER_NO_MIRROR", "0"),
@@ -2838,6 +2839,12 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         ("DARNER_LEAVE_OUT", "731a39171b568298"),
     ] {
         s.insert(key.to_owned(), value.to_owned());
+    }
+    // Isolate placed-copy barriers on matched gameplay routes. This must
+    // remain opt-in until both lighting and frame-time checks pass.
+    if std::env::var_os("STIRLING_EXPERIMENTAL_PLACED_BARRIERS").is_some_and(|v| v == "1") {
+        s.insert("DARNER_NARROW_BARRIERS".to_owned(), "place".to_owned());
+        println!("Stirling: experimental placed-copy barriers enabled");
     }
     // Matched-route A/B control of the write-watch collector.
     if std::env::var_os("STIRLING_LEGACY_WATCH").is_some_and(|v| v == "1") {
