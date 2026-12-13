@@ -7,3 +7,7 @@ Work directly in `native-runtime/`, not the retired upstream overlay. Prioritize
 After substantive work, append dated entries to WORKING_HISTORY.md with commit/build references, exact changes, verification, regressions, measured results, remaining limitations and next work. If CI is still running, record that status rather than inventing a pass. User preference: professional, concise, no emoji, no tracking suffix on links. Do not ask the user to repeat details already recorded. 
 
 For each architectural replacement, audit the previous implementation and note any optimization that is retained, superseded or bypassed. Add live-path coverage or telemetry, not just an isolated contract. The current performance objective is sustained >30 FPS before capping; prioritize critical-path wall time and frame tails, not lower CPU occupancy alone.
+
+## Mandatory CI branch separation
+
+Playable branches (including `critical-path-renderer`) must build and stage only the game executable. Never add regression, contract, benchmark, WARP, replay or other test jobs/steps to `.github/workflows/direct-runtime.yml`. Run all such testing exclusively on `performance-regression-tests`, synchronizing the changed runtime source into that branch without overwriting its test harnesses. Keep the playable artifact executable-only; a basic executable launch/help check is permitted. Do not gate playable builds on regression jobs. Preserve this separation on future changes.
