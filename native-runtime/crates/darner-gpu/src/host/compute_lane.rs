@@ -53,7 +53,9 @@ impl Lane {
         unsafe {
             direct.Signal(&self.direct_ready, *value)?;
             self.queue.Wait(&self.direct_ready, *value)?;
-            self.queue.ExecuteCommandLists(lists);
+            // Preserve each execution boundary (including state decay); only
+            // eliminate intermediate direct-queue round trips with no direct work.
+            for list in lists { self.queue.ExecuteCommandLists(std::slice::from_ref(list)); }
             self.queue.Signal(&self.compute_done, *value)?;
             direct.Wait(&self.compute_done, *value)?;
         }

@@ -33,6 +33,73 @@ impl<T> DeadlineQueue<T> {
         }
     }
 }
+/// Positive-only texture-use cache for a host recording. Full pointer
+/// equality is required; a miss or collision always consults the real set.
+/// Reset is serialized with recording and clears all entries.
+pub(crate) struct RecentTextureUses {
+    slots: [std::sync::atomic::AtomicUsize; 8],
+}
+impl Default for RecentTextureUses {
+    fn default() -> Self { Self { slots: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)) } }
+}
+impl RecentTextureUses {
+    fn slot(key: usize) -> usize {
+        ((key as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 61) as usize
+    }
+    pub(crate) fn contains(&self, key: usize) -> bool {
+        key != 0 && self.slots[Self::slot(key)].load(Ordering::Acquire) == key
+    }
+    pub(crate) fn remember(&self, key: usize) {
+        if key != 0 { self.slots[Self::slot(key)].store(key, Ordering::Release); }
+    }
+    pub(crate) fn clear(&self) {
+        for slot in &self.slots { slot.store(0, Ordering::Release); }
+    }
+}
+#[cfg(test)]
+#[test]
+fn texture_use_cache_is_positive_only_and_recording_scoped() {
+    let cache = RecentTextureUses::default();
+    assert!(!cache.contains(0));
+    let a = 0x1000;
+    let b = (a+1..a+100).find(|&k| RecentTextureUses::slot(k) == RecentTextureUses::slot(a)).unwrap();
+    assert!(!cache.contains(a));
+    cache.remember(a);
+    assert!(cache.contains(a));
+    assert!(!cache.contains(b));
+    cache.remember(b);
+    assert!(!cache.contains(a));
+    assert!(cache.contains(b));
+    cache.clear();
+    assert!(!cache.contains(b));
+}
+/// A byte reservation remains live until its owner has retired. Overflow
+/// returns None, never waits for the GPU or competes for another allocation.
+pub(crate) struct BytePermit<'a> { used: &'a AtomicU64, bytes: u64 }
+impl<'a> BytePermit<'a> {
+    pub(crate) fn take(used: &'a AtomicU64, bytes: u64, limit: u64) -> Option<Self> {
+        if bytes==0 {return None;}
+        used.fetch_update(Ordering::AcqRel,Ordering::Acquire,|old|
+            old.checked_add(bytes).filter(|&next|next<=limit)).ok()?;
+        Some(Self{used,bytes})
+    }
+}
+impl Drop for BytePermit<'_> {
+    fn drop(&mut self){self.used.fetch_sub(self.bytes,Ordering::AcqRel);}
+}
+#[cfg(test)]
+#[test]
+fn detile_reservation_bounds_live_bytes_and_releases_on_drop(){
+    let used=AtomicU64::new(0);
+    let a=BytePermit::take(&used,60,100).unwrap();
+    let b=BytePermit::take(&used,40,100).unwrap();
+    assert!(BytePermit::take(&used,1,100).is_none());
+    drop(a);
+    let c=BytePermit::take(&used,60,100).unwrap();
+    drop(b);drop(c);
+    assert_eq!(used.load(Ordering::Acquire),0);
+    assert!(BytePermit::take(&used,u64::MAX,100).is_none());
+}
 /// Feedback controller, with hysteresis and at least one speculative lane.
 pub(crate) fn speculative_lanes(current: usize, total: usize, cpu_percent: f64) -> usize {
     if total == 0 { return 0; }

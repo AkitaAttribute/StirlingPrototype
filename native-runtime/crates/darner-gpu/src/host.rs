@@ -2991,6 +2991,7 @@ pub(crate) struct HostList {
     list7: Option<ID3D12GraphicsCommandList7>,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
+    recent_texture_uses: crate::stirling_arch::RecentTextureUses,
     pub(crate) queries: Mutex<crate::query::Recording>,
     query_readback: OnceLock<Option<(ID3D12Resource, usize)>>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -8009,7 +8010,9 @@ pub(crate) fn settle_now(why: usize) {
     if !late() {
         return;
     }
-    let Some(host) = host() else {
+    // Before host publication no GPU flight can exist. Do not initialize
+    // D3D12 on a title CPU fence wait or recurse into device creation.
+    let Some(host) = host_made() else {
         return;
     };
     if relay() && settle_unlocked() {
@@ -9475,21 +9478,20 @@ impl Host {
     }
 
     fn execute_submission_lists(&self, lists: &[Option<ID3D12CommandList>]) {
-        let mut start = 0;
-        for (i, item) in lists.iter().enumerate() {
-            if item.as_ref().is_some_and(|l| unsafe { l.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE) {
-                if start < i {
-                    before_send(&self.queue);
-                    unsafe { self.queue.ExecuteCommandLists(&lists[start..i]); }
-                }
-                let lane = self.compute_lane().unwrap_or_else(|| fail(format_args!("compute list has no native compute queue")));
-                lane.submit(&self.queue, &lists[i..i+1]).unwrap_or_else(|e| fail(format_args!("native compute handoff failed: {e}")));
-                start = i+1;
+        let is_compute=|item:&Option<ID3D12CommandList>|item.as_ref().is_some_and(|l|unsafe{l.GetType()}==D3D12_COMMAND_LIST_TYPE_COMPUTE);
+        let mut start=0;
+        while start<lists.len(){
+            let compute=is_compute(&lists[start]);
+            let mut end=start+1;
+            while end<lists.len() && is_compute(&lists[end])==compute{end+=1;}
+            if compute{
+                let lane=self.compute_lane().unwrap_or_else(||fail(format_args!("compute list has no native compute queue")));
+                lane.submit(&self.queue,&lists[start..end]).unwrap_or_else(|e|fail(format_args!("native compute handoff failed: {e}")));
+            }else{
+                before_send(&self.queue);
+                unsafe{self.queue.ExecuteCommandLists(&lists[start..end]);}
             }
-        }
-        if start < lists.len() {
-            before_send(&self.queue);
-            unsafe { self.queue.ExecuteCommandLists(&lists[start..]); }
+            start=end;
         }
     }
 
@@ -9539,6 +9541,7 @@ impl Host {
                 list7: list.cast::<ID3D12GraphicsCommandList7>().ok(),
                 list,
                 deferred: Mutex::default(),
+                recent_texture_uses: Default::default(),
                 scratch: Mutex::default(),
                 shared_scratch: Mutex::new(Scratch::shared()),
                 states: Mutex::default(),
@@ -13730,6 +13733,7 @@ impl HostList {
             coming.wait();
         }
         self.recycle_read_backs();
+        self.recent_texture_uses.clear();
         self.deferred().clear();
         self.batch_args.lock().unwrap_or_else(|e| e.into_inner()).1 = 0;
         if crate::query::enabled() {
@@ -14645,9 +14649,10 @@ impl HostList {
                     record_twin_copy(list, &depth.texture, twin, *colour);
                 }
                 // Buffers only: detile before any prelude texture copy reads them.
-                for (upload, _) in &plan.uploads {
-                    upload.staging().record_detile(list, plan.submission);
-                }
+                // Hold staging references until all dispatches and both
+                // transition waves are recorded in this prelude.
+                let upload_stagings:Vec<_>=plan.uploads.iter().map(|(upload,_)|upload.staging()).collect();
+                crate::texture::Staging::record_detile_batch(upload_stagings.iter().map(|s|s.as_ref()),list,plan.submission);
                 for (upload, _) in &plan.uploads {
                     upload.record(list);
                 }
@@ -14658,9 +14663,7 @@ impl HostList {
                     crate::alias_rt::record_activation(list, &copy.texture, copy.flags(), *state, true, *init);
                 }
                 // Buffers only: the textures' states above are not touched.
-                for staging in &plan.detiles {
-                    staging.record_detile(list, plan.submission);
-                }
+                crate::texture::Staging::record_detile_batch(plan.detiles.iter().map(|s|s.as_ref()),list,plan.submission);
                 crate::cardmeter::end(list, timed);
                 list.Close()
             })
@@ -15509,7 +15512,11 @@ impl HostList {
     /// Whether this is the first time since the reset that the list asks
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
-        self.deferred().textures.insert(key)
+        if self.recent_texture_uses.contains(key) { return false; }
+        let mut deferred = self.deferred();
+        let first = deferred.textures.insert(key);
+        self.recent_texture_uses.remember(key);
+        first
     }
 
     /// The list read the heap's buffers by index without doing the frame's
@@ -15521,7 +15528,11 @@ impl HostList {
     /// Whether `key` was asked about ([`HostList::first_use`]) since the
     /// reset.
     pub(crate) fn used(&self, key: usize) -> bool {
-        self.deferred().textures.contains(&key)
+        if self.recent_texture_uses.contains(key) { return true; }
+        let deferred = self.deferred();
+        let used = deferred.textures.contains(&key);
+        if used { self.recent_texture_uses.remember(key); }
+        used
     }
 
     /// Record the velocity-pass camera in this list's command order.

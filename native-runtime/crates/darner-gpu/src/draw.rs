@@ -3063,6 +3063,7 @@ impl State {
         let list_now = (std::ptr::from_ref(list) as usize, list.epoch());
         if self.host_list != list_now {
             self.host_list = list_now;
+            self.root_args.clear();
             self.host_pipeline = 0;
             self.host_roots = [0; 2];
             self.host_heaps = [0; 2];
@@ -3101,7 +3102,7 @@ impl State {
             0
         };
         TESTED_DEPTH.set((tested, false));
-        if !compute && crate::root_args::on() {
+        if !compute && (crate::root_args::on() || crate::root_args::spans_on()) {
             crate::root_args::report();
         }
         // Textures picked by index, before anything asks for them.
@@ -3296,13 +3297,21 @@ impl State {
                 }
                 // (`DARNER_ROOT_ARG_SKIP=1`: not when the list holds these
                 // very dwords there already.)
-                let skip = !compute && crate::root_args::on() && !self.root_args.constants(param, values);
-                // SAFETY: an open list; `values` covers the parameter.
+                // Keep internal compute passes on the full-write path. Graphics
+                // uses the already invalidated per-recording root argument cache.
+                let span = if !compute && crate::root_args::spans_on() {
+                    self.root_args.constants_span(param, values)
+                } else if !compute && crate::root_args::on() && !self.root_args.constants(param, values) {
+                    0..0
+                } else {
+                    0..values.len()
+                };
+                // SAFETY: an open list; the selected span lies inside values.
                 unsafe {
                     if compute {
                         l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else if !skip {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                    } else if !span.is_empty() {
+                        l.SetGraphicsRoot32BitConstants(param, span.len() as u32, values[span.clone()].as_ptr().cast(), span.start as u32);
                     }
                 }
             }
@@ -6740,20 +6749,21 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let hash_started = std::time::Instant::now();
             let mapping=crate::watch::changes();
-            let words:Vec<_>=(0..n).map(|k|{
+            let mut words:Vec<_>=(0..n).map(|k|{
                 let at=table+u64::from(k)*32;
                 unsafe{(at as *const [u32;3]).read_unaligned()}
             }).collect();
             let virtual_table = self.stirling_virtual_allowed;
             let shadow_gen = crate::shadow::changes();
-            let mut identity_words = words.clone();
+            // Only virtual tables include generation sentinels. Nonvirtual
+            // tables retain their original words for cross-list sharing.
             if virtual_table {
                 // Distinct mappings and backing generations never reuse old
                 // physical slots, including when the guest record is unchanged.
-                identity_words.push([0x56544231, mapping as u32, (mapping >> 32) as u32]);
-                identity_words.push([0x53484431, shadow_gen as u32, (shadow_gen >> 32) as u32]);
+                words.push([0x56544231, mapping as u32, (mapping >> 32) as u32]);
+                words.push([0x53484431, shadow_gen as u32, (shadow_gen >> 32) as u32]);
             }
-            let key=(table,n,self.stirling_local_tables.identity(&identity_words));
+            let key=(table,n,self.stirling_local_tables.identity(&words));
             #[cfg(feature = "diagnostics")]
             {
                 crate::copystat::add(crate::copystat::C::HashNs, hash_started.elapsed().as_nanos() as u64);

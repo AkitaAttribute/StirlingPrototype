@@ -351,6 +351,44 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, d: &Detiler, raw: &ID3D12
     }
 }
 
+/// Distinct live staging outputs can share their transition waves. The
+/// existing per-buffer path handles any duplicate physical resource.
+pub(crate) fn record_batch(list:&ID3D12GraphicsCommandList,d:&Detiler,
+    jobs:&[(&ID3D12Resource,&ID3D12Resource,&[Job])]) {
+    if jobs.is_empty(){return;}
+    use windows::core::Interface;
+    use crate::host::transition;
+    let mut distinct=std::collections::HashSet::with_capacity(jobs.len());
+    if jobs.len()==1 || !jobs.iter().all(|(_,linear,_)|distinct.insert(linear.as_raw() as usize)){
+        for &(raw,linear,work) in jobs{record(list,d,raw,linear,work);}
+        return;
+    }
+    let before:Vec<_>=jobs.iter().map(|(_,linear,_)|transition(linear,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)).collect();
+    let after:Vec<_>=jobs.iter().map(|(_,linear,_)|transition(linear,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON)).collect();
+    // No staging output aliases another live output. No copies or graphics
+    // commands are moved across this wave; both transitions remain present.
+    unsafe{
+        crate::barstat::rb(list,&before);
+        list.SetComputeRootSignature(&d.root);
+        list.SetPipelineState(&d.pso);
+        for &(raw,linear,work) in jobs{
+            list.SetComputeRootShaderResourceView(1,raw.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(2,linear.GetGPUVirtualAddress());
+            for job in work{
+                list.SetComputeRoot32BitConstants(0,CONSTANTS as u32,job.constants.as_ptr().cast(),0);
+                list.Dispatch(job.groups[0],job.groups[1],job.groups[2]);
+            }
+        }
+        crate::barstat::rb(list,&after);
+    }
+    static SAVED:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+    let n=2*(jobs.len() as u64-1);
+    let old=SAVED.fetch_add(n,std::sync::atomic::Ordering::Relaxed);
+    if old==0 || old/4096!=(old+n)/4096{
+        tracing::info!(target:"stirling::detile",barrier_calls_saved=old+n,"independent upload detile waves");
+    }
+}
+
 /// Since the last frame-rate line: textures detiled on the card, their
 /// dispatches, the bytes the PC copied into staging buffers whole for
 /// them, and the microseconds that copying took; textures whose staging
@@ -468,6 +506,10 @@ mod tests {
     /// pseudo-random tiled bytes; `held` as the mask of held levels (the
     /// CPU's zeros for the others, as `Staging::detile` writes them).
     fn both(rig: &mut Rig, d: &Detiler, case: &Case, held: u32) -> bool {
+        compare_detile(rig,d,case,held,false)
+    }
+
+    fn compare_detile(rig: &mut Rig, d: &Detiler, case: &Case, held: u32, batched: bool) -> bool {
         let texture = Texture::new(&TextureDesc {
             dimension: case.dimension,
             width: case.width,
@@ -537,11 +579,25 @@ mod tests {
         }
         let linear = rig.buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, total);
         let back = rig.buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, total);
+        let second=batched.then(||rig.buffer(D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON,total));
+        let back2=batched.then(||rig.buffer(D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_FLAG_NONE,D3D12_RESOURCE_STATE_COPY_DEST,total));
         rig.run(|list| {
-            record(list, d, &upload, &linear, &jobs);
-            // SAFETY: an open list; the buffers outlive the run. The linear
-            // buffer is promoted to the copy source state by the copy.
-            unsafe { list.CopyBufferRegion(&back, 0, &linear, 0, total) };
+            if let Some(second)=&second{
+                record_batch(list,d,&[(&upload,&linear,&jobs),(&upload,second,&jobs)]);
+            }else{record(list, d, &upload, &linear, &jobs);}
+            // SAFETY: an open list; all buffers outlive the run. The linear
+            // buffers are promoted to copy source state by the copies.
+            unsafe {
+                list.CopyBufferRegion(&back, 0, &linear, 0, total);
+                if let (Some(second),Some(back2))=(&second,&back2){
+                    list.CopyBufferRegion(back2,0,second,0,total);
+                }
+            };
+        });
+        let card2=back2.as_ref().map(|b| {
+            let read=map(b);
+            // SAFETY: completed readback of total bytes, held below.
+            unsafe{std::slice::from_raw_parts(read.cast_const(),total as usize)}
         });
         let read = map(&back);
         // SAFETY: the read-back buffer holds `total` bytes the list wrote.
@@ -558,7 +614,7 @@ mod tests {
                 for y in 0..m.height as usize {
                     let at = footprint.Offset as usize + z * f.RowPitch as usize * r as usize + y * f.RowPitch as usize;
                     let own = m.width as usize * n;
-                    if cpu[at..at + own] != card[at..at + own] {
+                    if cpu[at..at + own] != card[at..at + own] || card2.is_some_and(|c|cpu[at..at+own]!=c[at..at+own]) {
                         if same {
                             eprintln!(
                                 "{:?} {}x{}x{} {:?}: subresource {i} (mip {mip}) row {y} depth {z} differs",
@@ -614,6 +670,15 @@ mod tests {
         all &= both(&mut rig, &d, &cases[1], !0b10);
         all &= both(&mut rig, &d, &cases[4], !0b1);
         assert!(all, "the card's detiling differs from the CPU's (see above)");
+    }
+
+    #[test]
+    fn batched_detile_waves_match_cpu_on_distinct_outputs(){
+        let mut rig=Rig::new().expect("WARP adapter required for batched detile regression");
+        let d=make(&rig.device).expect("detile shader compiles");
+        let case=Case{dimension:Dimension::Tex2d,width:129,height:65,depth:1,mips:8,
+            format:DXGI_FORMAT_R8G8B8A8_UNORM,swizzle:Swizzle::SW_4KB_S};
+        assert!(compare_detile(&mut rig,&d,&case,!0b10,true));
     }
 
     /// The costs this replaces, on this PC (run alone, in release:
