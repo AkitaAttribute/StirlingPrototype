@@ -98,6 +98,9 @@ jobs:
           DARNER_THIN_COALESCE: '1'
           STIRLING_ROOT_PACKETS: '0'
         run: cargo +stable test --release --locked --target x86_64-pc-windows-msvc -p darner-gpu --lib raster_packet_preserves_observable_commands -- --nocapture
+      - name: Verify minimal root constant spans and recording invalidation
+        working-directory: native-runtime
+        run: cargo +stable test --release --locked --target x86_64-pc-windows-msvc -p darner-gpu --lib root_args::tests -- --nocapture
       - name: Verify and stage executable
         shell: pwsh
         run: |

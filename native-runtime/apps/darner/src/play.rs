@@ -2760,6 +2760,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         // Only fold overwritten independent raster state before an observer.
         // Experimental root packet folding remains separately opt-in.
         ("DARNER_THIN_COALESCE", "1"),
+        ("STIRLING_ROOT_CONSTANT_SPANS", "1"),
         ("DARNER_THIN_THREADS", "8"),
         // Prefer sleeping helpers under high measured CPU pressure. The
         // renderer may admit the configured short spin only with headroom.

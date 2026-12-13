@@ -2991,6 +2991,7 @@ pub(crate) struct HostList {
     list7: Option<ID3D12GraphicsCommandList7>,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
+    recent_texture_uses: crate::stirling_arch::RecentTextureUses,
     pub(crate) queries: Mutex<crate::query::Recording>,
     query_readback: OnceLock<Option<(ID3D12Resource, usize)>>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -8009,7 +8010,9 @@ pub(crate) fn settle_now(why: usize) {
     if !late() {
         return;
     }
-    let Some(host) = host() else {
+    // Before host publication no GPU flight can exist. Do not initialize
+    // D3D12 on a title CPU fence wait or recurse into device creation.
+    let Some(host) = host_made() else {
         return;
     };
     if relay() && settle_unlocked() {
@@ -9539,6 +9542,7 @@ impl Host {
                 list7: list.cast::<ID3D12GraphicsCommandList7>().ok(),
                 list,
                 deferred: Mutex::default(),
+                recent_texture_uses: Default::default(),
                 scratch: Mutex::default(),
                 shared_scratch: Mutex::new(Scratch::shared()),
                 states: Mutex::default(),
@@ -13730,6 +13734,7 @@ impl HostList {
             coming.wait();
         }
         self.recycle_read_backs();
+        self.recent_texture_uses.clear();
         self.deferred().clear();
         self.batch_args.lock().unwrap_or_else(|e| e.into_inner()).1 = 0;
         if crate::query::enabled() {
@@ -15509,7 +15514,11 @@ impl HostList {
     /// Whether this is the first time since the reset that the list asks
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
-        self.deferred().textures.insert(key)
+        if self.recent_texture_uses.contains(key) { return false; }
+        let mut deferred = self.deferred();
+        let first = deferred.textures.insert(key);
+        self.recent_texture_uses.remember(key);
+        first
     }
 
     /// The list read the heap's buffers by index without doing the frame's
@@ -15521,7 +15530,11 @@ impl HostList {
     /// Whether `key` was asked about ([`HostList::first_use`]) since the
     /// reset.
     pub(crate) fn used(&self, key: usize) -> bool {
-        self.deferred().textures.contains(&key)
+        if self.recent_texture_uses.contains(key) { return true; }
+        let deferred = self.deferred();
+        let used = deferred.textures.contains(&key);
+        if used { self.recent_texture_uses.remember(key); }
+        used
     }
 
     /// Record the velocity-pass camera in this list's command order.

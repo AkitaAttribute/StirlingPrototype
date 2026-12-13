@@ -37,6 +37,21 @@ pub(crate) fn on() -> bool {
     })
 }
 
+/// Use the existing graphics argument invalidation protocol, but leave
+/// compute arguments untouched: internal compute passes may clobber them.
+pub(crate) fn spans_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("STIRLING_ROOT_CONSTANT_SPANS").is_some_and(|v| v == "1"))
+}
+
+/// First and last changed dwords. A different width is not a known match.
+fn changed_span(previous: &[u32], values: &[u32]) -> std::ops::Range<usize> {
+    if previous.len() != values.len() { return 0..values.len(); }
+    let Some(lo) = previous.iter().zip(values).position(|(a,b)| a != b) else { return 0..0 };
+    let hi = previous.iter().zip(values).rposition(|(a,b)| a != b).unwrap() + 1;
+    lo..hi
+}
+
 /// The kind of a root argument (a parameter's type is fixed by its root
 /// signature; kept with the value all the same).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +102,33 @@ impl RootArgs {
         }
     }
 
+    /// Exact minimal contiguous changed span. Unknown parameters and changed
+    /// widths are initialized in full. This uses the same recording/signature
+    /// invalidations as constants(), rather than a second cache.
+    pub(crate) fn constants_span(&mut self, param: u32, values: &[u32]) -> std::ops::Range<usize> {
+        count(CONSTANTS_ASKED);
+        let span = match self.constants.iter_mut().find(|(p, _)| *p == param) {
+            Some((_, held)) => {
+                let span = changed_span(held, values);
+                if held.len() != values.len() {
+                    held.clear();
+                    held.extend_from_slice(values);
+                } else if !span.is_empty() {
+                    held[span.clone()].copy_from_slice(&values[span.clone()]);
+                }
+                span
+            }
+            None => {
+                self.constants.push((param, values.to_vec()));
+                0..values.len()
+            }
+        };
+        if span.is_empty() { count(CONSTANTS_LEFT_OUT); }
+        WORDS_ASKED.fetch_add(values.len() as u64, Relaxed);
+        WORDS_SENT.fetch_add(span.len() as u64, Relaxed);
+        span
+    }
+
     /// Whether the view or table `value` of `kind` must be set at `param`;
     /// noted as held if so.
     pub(crate) fn view(&mut self, param: u32, kind: Kind, value: u64) -> bool {
@@ -114,6 +156,9 @@ const VIEWS_ASKED: usize = 2;
 const VIEWS_LEFT_OUT: usize = 3;
 static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+static WORDS_ASKED: AtomicU64 = AtomicU64::new(0);
+static WORDS_SENT: AtomicU64 = AtomicU64::new(0);
+
 fn count(which: usize) {
     COUNTS[which].fetch_add(1, Relaxed);
 }
@@ -132,6 +177,12 @@ pub(crate) fn report() {
     }
     let frames = (frame - from) as f64;
     let [ca, cl, va, vl] = COUNTS.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames);
+    let asked = WORDS_ASKED.swap(0, Relaxed);
+    let sent = WORDS_SENT.swap(0, Relaxed);
+    if asked != 0 {
+        tracing::info!(target:"stirling::root_spans", frames, words_asked=asked, words_sent=sent,
+            words_saved=asked.saturating_sub(sent), "exact graphics root constant updates");
+    }
     tracing::info!(
         "graphics root arguments a frame over {frames:.0} frames (DARNER_ROOT_ARG_SKIP): constants set {:.0} of {:.0} asked \
          ({:.0} left out as held), root views and one-view tables set {:.0} of {:.0} ({:.0} left out)",
@@ -147,6 +198,23 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minimal_spans_replay_exactly_and_invalidate_on_reset() {
+        let mut held = RootArgs::default();
+        let mut gpu = [0u32; 8];
+        for values in [[1,2,3,4,5,6,7,8], [1,2,9,4,10,6,7,8], [1,2,9,4,10,6,7,8], [0,2,9,4,10,6,7,0]] {
+            let span = held.constants_span(0, &values);
+            gpu[span.clone()].copy_from_slice(&values[span]);
+            assert_eq!(gpu, values);
+        }
+        assert_eq!(held.constants_span(0, &[0,2,9,4,10,6,7,0]), 0..0);
+        assert_eq!(held.constants_span(0, &[0,2,9,4,11,6,7,0]), 4..5);
+        assert_eq!(held.constants_span(0, &[0,2]), 0..2);
+        assert_eq!(held.constants_span(1, &[0,2]), 0..2);
+        held.clear();
+        assert_eq!(held.constants_span(0, &[0,2]), 0..2);
+    }
 
     #[test]
     fn an_argument_is_set_again_only_when_it_changed() {
