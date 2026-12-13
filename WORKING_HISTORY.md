@@ -1,6 +1,6 @@
 # StirlingPrototype working history
 
-**Active branch:** `event-driven-renderer`. This is the development record for the ongoing CPU-first renderer project, not a release claim. Append new dated entries with commit links, measured results, failed approaches, limitations and the next actionable target. Read this file before changing the project.
+**Active branch:** `critical-path-renderer`. This is the development record for the ongoing CPU-first renderer project, not a release claim. Append new dated entries with commit links, measured results, failed approaches, limitations and the next actionable target. Read this file before changing the project.
 
 ## Objective and constraints
 
@@ -63,3 +63,8 @@ Branch: `critical-path-renderer` from `event-driven-renderer`; never use the fai
 - `4319053`: indexed GPU ownership directory and per-block version/fence cancellation recovery. Qualified late ownership is integrated. Lazy readback remains opt-in (STIRLING_LAZY_READBACK=1) because the existing fault path restores CPU page protection before merging GPU data; unrelated concurrent CPU readers could see stale bytes. A hidden writable mapping or equivalent atomic visibility protocol is required to enable it safely by default.
 - `0a7362d`: native D3D12 COMPUTE queue for runtime-owned comparison passes, using typed allocators/lists and GPU-side fences. Guest lists remain DIRECT; dependent comparison and graphics work must join in order. This is actual separate-queue execution, not independent guest graphics/compute overlap.
 - Regression suite runs checked-in runtime tests, including resource certificate invalidation, frame feedback, pre-ask coverage, ownership versions, and WARP shader dispatch/readback. The matched gameplay FPS gate is retained; no measured FPS gain or 30 FPS result yet. Earlier intermediate builds were superseded by subsequent commits. The contracts job for 0a7362d passed; final build and runtime regression status must be checked separately.
+
+
+## 2026-12-13 — VODKA-inspired throughput on the current branch
+
+Baseline `85c51f221a21c4d893feb1a3cd53efcad3ac354f` (conservative placed-copy ordering for lighting isolation), [Windows CI 49048104338](https://github.com/AkitaAttribute/StirlingPrototype/actions/runs/49048104338) passed. The earlier event-driven branch experiment `0e666c6` targeted an obsolete branch; do not merge that branch wholesale. Current critical-path code already uses split mode 2, ready-line preparation, urgent batch wakeups with reserve admission and a measured 90% CPU target (not an OS hard limit). Retain these plus native comparison compute, exact readback batching, device-local placement and conservative barriers. Restore full release LTO, single codegen unit, nonincremental release and isolated cache namespace; allow a longer CI timeout. Enable existing raster packet folding only, keeping experimental root packet folding opt-in. Added live Front::put test with draw boundary and exact command words, invoked in Windows CI. No shader ABI changes or fidelity reductions. PGO needs genuine gameplay profiles; do not claim training, host command-list merging or additional async compute. No matched gameplay results yet; new CI and native FPS/lighting verification pending.

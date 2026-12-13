@@ -2757,7 +2757,9 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         ("DARNER_WIDE_MERGE", "1"),
         ("DARNER_UPLOAD_QUEUE", "8"),
         ("DARNER_SEND_PASS_AWAY", "1"),
-        ("DARNER_THIN_COALESCE", "0"),
+        // Only fold overwritten independent raster state before an observer.
+        // Experimental root packet folding remains separately opt-in.
+        ("DARNER_THIN_COALESCE", "1"),
         ("DARNER_THIN_THREADS", "8"),
         // Prefer sleeping helpers under high measured CPU pressure. The
         // renderer may admit the configured short spin only with headroom.

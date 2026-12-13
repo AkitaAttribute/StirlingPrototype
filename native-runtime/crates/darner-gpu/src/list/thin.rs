@@ -1882,6 +1882,39 @@ mod tests {
         assert!(at::<u32>(&w[1..], 2, 0).is_null());
     }
 
+    /// Exercise the actual recording path used by the launcher, not just
+    /// the standalone packet helper. Both modes must retain the draw and
+    /// its pre/post raster state; only redundant pre-draw state may vanish.
+    #[test]
+    fn raster_packet_preserves_observable_commands() {
+        let mut f = Front::default();
+        f.recording = Some(Arc::new(Recording::new(0)));
+        let topology = Plain::TOPOLOGY as u64;
+        let stencil = Plain::STENCIL_REF as u64;
+        let draw = Plain::DRAW as u64;
+        f.put(topology, &[1]);
+        f.put(stencil, &[7]);
+        f.put(topology, &[3]);
+        f.put(draw, &[3, 1, 0, 0]);
+        f.put(topology, &[4]);
+        let mut observed = Vec::new();
+        let mut at = 0;
+        while at < f.words.len() {
+            let header = f.words[at];
+            let len = (header >> 16) as usize;
+            observed.push((header & 0xffff, f.words[at + 1..at + 1 + len].to_vec()));
+            at += 1 + len;
+        }
+        let mut expected = Vec::new();
+        if !coalesce() { expected.push((topology, vec![1])); }
+        if coalesce() { expected.push((topology, vec![3])); }
+        expected.push((stencil, vec![7]));
+        if !coalesce() { expected.push((topology, vec![3])); }
+        expected.push((draw, vec![3, 1, 0, 0]));
+        expected.push((topology, vec![4]));
+        assert_eq!(observed, expected);
+    }
+
     /// Work of ours written down in a stream is taken out of it once: run
     /// on the list the stream is translated on, or dropped unrun when the
     /// recording was let go of (or there is no host list).
