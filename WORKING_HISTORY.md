@@ -2,6 +2,19 @@
 
 **Active branch:** `critical-path-renderer`. This is the development record for the ongoing CPU-first renderer project, not a release claim. Append new dated entries with commit links, measured results, failed approaches, limitations and the next actionable target. Read this file before changing the project.
 
+## Mandatory preflight: branch and workflow ownership
+
+These are standing user requirements, not optional recommendations. They override historical entries and inherited upstream workflows. Before modifying source, tests, or CI:
+
+1. Resolve the exact remote HEAD of the branch the user most recently designated. The current playable branch is `critical-path-renderer`; `event-driven-renderer` is historical, not the default target. Do not select a branch from an old log or historical note. If the user designates a newer branch, use it and update both instruction files.
+2. Inspect the live workflow and recent runs for both the playable branch and `performance-regression-tests`. Verify the actual job and step definitions, not just the names of the artifacts.
+3. Apply runtime changes on the designated playable branch first. Synchronize changed runtime source (including embedded unit-test source) into `performance-regression-tests` without overwriting its dedicated harnesses or unrelated work; check divergence before updating it. Do not merge the test branch back into the playable branch or force-push either branch.
+4. Playable workflow: `.github/workflows/direct-runtime.yml` compiles the Windows release game executable, stages it, optionally checks `--help`, and uploads only `dist/StirlingPrototype.exe`. No test job, `cargo test`, `rustc --test`, CMake/CTest contract, WARP test, replay, benchmark, test artifact, or dependency on a regression job is allowed. Preserve the release performance settings unless the user requests a change.
+5. Test workflow: `.github/workflows/performance-tests.yml` runs exclusively on `performance-regression-tests` (including PRs targeting it). Put every automated regression, correctness, performance, WARP, replay, synthetic and contract test here, with measurement artifacts. Do not require those jobs to complete before the playable executable is available.
+6. Before pushing, verify the playable workflow has zero test execution steps and an executable-only artifact; verify the regression workflow exercises the corresponding current runtime code. After pushing, check both remote HEADs and the actual run/step status. A pending test is not a pass. Do not restart an active build unnecessarily through repeated pushes.
+
+The playable build and regression suite must remain separate even when a task explicitly asks for new tests.
+
 ## Objective and constraints
 
 Deliver a playable Xbox Series X title runtime on Windows with substantially reduced whole-process CPU work and improved sustained FPS and frame tails. The user's RTX 3090 has 24 GB VRAM; physical RAM is approximately 64 GB. Prioritize eliminating work, not adding polling, threads, or endless allocator tweaks. Preserve visible correctness and avoid forcing shader recompilation for CPU-only changes. Do not claim performance gains from synthetic benchmarks alone. The user explicitly authorized major architectural replacements and abandoning Darner as the upstream development architecture. Retain proven compatibility code as needed for gameplay; inherited modules are not proof of a completed independent renderer.
@@ -84,3 +97,7 @@ Follow-up: actual WARP test submits two distinct batched detile outputs, reads b
 ### 2026-12-13 — restore mandatory CI separation
 
 The prior changes incorrectly added regression gates to the playable workflow. Removed the entire contracts job and all cargo test steps from direct-runtime.yml, retaining release compiler settings and executable-only staging. All moved contracts, CMake tests and native targeted tests run on performance-regression-tests against synchronized runtime source. The game workflow is not dependent on regression CI. No renderer changes in this workflow correction.
+
+### 2026-12-13 — persistent branch/workflow handoff
+
+User reiterated the mandatory split. Playable workflow correction: `0b31c9e` ([build 49176336257](https://github.com/AkitaAttribute/StirlingPrototype/actions/runs/49176336257)); regression workflow and all 11 changed runtime source files synchronized in `ddaeb20` ([suite 49176346703](https://github.com/AkitaAttribute/StirlingPrototype/actions/runs/49176346703)). Verified playable workflow contained zero test execution commands and uploaded only `dist/StirlingPrototype.exe`. All historical descriptions of tests in playable CI are superseded; test execution belongs only on `performance-regression-tests`. This documentation update does not change runtime code or workflows. Check current CI for completion before claiming success.
