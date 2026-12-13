@@ -2747,7 +2747,9 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         ("DARNER_DIRECT_DYNAMIC_CBV", "1"),
         ("DARNER_FAST_LIST_VIEWS", "1"),
         ("DARNER_LIST_VIEWS_FRAME", "1"),
-        ("DARNER_SUBMIT_SPLIT", "1"),
+        // Overlap preparation and sending only with sealed submission-owned state.
+        // The careful mode keeps incompatible fills, copies and GPU-owned work inline.
+        ("DARNER_SUBMIT_SPLIT", "2"),
         ("DARNER_PRESENT_QUEUE", "0"),
         ("DARNER_GPU_DETILE", "1"),
         ("DARNER_FILL_AHEAD", "1"),
@@ -2757,7 +2759,8 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         ("DARNER_WIDE_MERGE", "1"),
         ("DARNER_UPLOAD_QUEUE", "8"),
         ("DARNER_SEND_PASS_AWAY", "1"),
-        ("DARNER_THIN_COALESCE", "0"),
+        // Fold only overwritten raster state in the same unobserved packet.
+        ("DARNER_THIN_COALESCE", "1"),
         ("DARNER_THIN_THREADS", "8"),
         ("DARNER_HELPER_PRIORITY", "0"),
         ("DARNER_LIST_PRIORITY", "0"),

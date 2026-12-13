@@ -644,10 +644,21 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             recording
         })
         .collect();
-    held(&READY).promote(|r| r.urgent.load(Acquire));
-    WORK.notify_one();
+    let wake = {
+        let mut ready = held(&READY);
+        ready.promote(|r| r.urgent.load(Acquire));
+        submission_wakes(ready.urgent_len())
+    };
+    // Several independently submitted recordings can be ready together. Wake
+    // a bounded number of the existing workers instead of serially waking
+    // one. The queue still grants exclusive ownership of each recording.
+    for _ in 0..wake { WORK.notify_one(); }
     recordings
 }
+
+// The launcher's existing worker budget is eight; do not wake idle workers
+// for speculative jobs or create additional workers here.
+fn submission_wakes(urgent: usize) -> usize { urgent.min(8) }
 
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
@@ -1557,7 +1568,16 @@ mod repeat {
 
 #[cfg(test)]
 mod repeat_tests {
-    use super::{CLOSE, Plain, repeats};
+    use super::{CLOSE, Plain, repeats, submission_wakes};
+
+    #[test]
+    fn submitted_batch_wakes_only_bounded_ready_work() {
+        assert_eq!(submission_wakes(0), 0);
+        assert_eq!(submission_wakes(1), 1);
+        assert_eq!(submission_wakes(4), 4);
+        assert_eq!(submission_wakes(8), 8);
+        assert_eq!(submission_wakes(64), 8);
+    }
 
     /// A stream holding one call, and where it begins (behind another word).
     fn written(op: u64, args: &[u64]) -> (Vec<u64>, Option<usize>) {
