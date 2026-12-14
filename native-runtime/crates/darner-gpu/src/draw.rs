@@ -6749,10 +6749,11 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let hash_started = std::time::Instant::now();
             let mapping=crate::watch::changes();
-            let mut words:Vec<_>=(0..n).map(|k|{
+            let mut words=self.stirling_local_tables.take_words();
+            words.extend((0..n).map(|k|{
                 let at=table+u64::from(k)*32;
                 unsafe{(at as *const [u32;3]).read_unaligned()}
-            }).collect();
+            }));
             let virtual_table = self.stirling_virtual_allowed;
             let shadow_gen = crate::shadow::changes();
             // Only virtual tables include generation sentinels. Nonvirtual
@@ -6785,7 +6786,10 @@ impl State {
                 && mapping&1==0 && mapping==crate::watch::changes()
                 && !self.fresh_tables.contains_key(&key)
                 && (0..n).all(|k|matches!(crate::descriptor::view(table+u64::from(k)*32),Some(View::Shader(..))|None));
-            let shared_id=if share{crate::stirling_changes::table_identity(crate::frame::current(),mapping,words)}else{key.2};
+            let shared_id=if share{crate::stirling_changes::table_identity(crate::frame::current(),mapping,words)}else{
+                self.stirling_local_tables.recycle_words(words);
+                key.2
+            };
             let heap_key=(std::ptr::from_ref(heap) as usize,(table,n,shared_id));
             if share
                 && !self.fresh_tables.contains_key(&key)

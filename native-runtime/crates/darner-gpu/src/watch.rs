@@ -581,28 +581,36 @@ impl PageEpochs {
 
     /// Collects only newer writes so a clean range needs no result allocation.
     fn collect_after(&self, first: usize, last: usize, since: u64) -> Vec<(usize, u64)> {
+        let mut out = Vec::new();
+        self.visit_after(first,last,since,|entry|out.push(entry));
+        out
+    }
+
+    /// Enumerate the authoritative epoch records under the same journal guard,
+    /// without imposing a heap allocation on the consumer.
+    fn visit_after(&self, first: usize, last: usize, since: u64, mut visit: impl FnMut((usize, u64))) {
         use std::sync::atomic::Ordering::Acquire;
         if first >= last || last > Self::MAX_PAGES {
-            return Vec::new();
+            return;
         }
         if last == first + 1 {
             let l0 = first >> Self::L0_SHIFT;
             let mid_ptr = self.0[l0].load(Acquire);
             if mid_ptr.is_null() {
-                return Vec::new();
+                return;
             }
             // SAFETY: non-null and permanently allocated.
             let mid = unsafe { &*mid_ptr };
             let leaf_ptr = mid[(first >> Self::L1_SHIFT) & (Self::L1_LEN - 1)].load(Acquire);
             if leaf_ptr.is_null() {
-                return Vec::new();
+                return;
             }
             // SAFETY: non-null and permanently allocated.
             let leaf = unsafe { &*leaf_ptr };
             let w = leaf[first & (Self::L2_LEN - 1)].load(Acquire);
-            return if w > since { vec![(first, w)] } else { Vec::new() };
+            if w > since { visit((first, w)); }
+            return;
         }
-        let mut out = Vec::new();
         let mut page = first;
         while page < last {
             let l0 = page >> Self::L0_SHIFT;
@@ -631,13 +639,12 @@ impl PageEpochs {
                     }
                     let w = leaf[page & (Self::L2_LEN - 1)].load(Acquire);
                     if w > since {
-                        out.push((page, w));
+                        visit((page, w));
                     }
                     page += 1;
                 }
             }
         }
-        out
     }
 
     fn any_after(&self, first: usize, last: usize, since: u64) -> bool {
@@ -2453,6 +2460,60 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()
         }
     })
+}
+
+/// Inline storage for the short ranges prevalent in buffer refreshes.
+/// Large ranges spill without truncation, preserving ascending page order.
+pub(crate) struct RefreshWrites {
+    inline: [(usize,u64);8],
+    count: usize,
+    spill: Vec<(usize,u64)>,
+}
+impl RefreshWrites {
+    fn new()->Self {Self{inline:[(0,0);8],count:0,spill:Vec::new()}}
+    fn push(&mut self,entry:(usize,u64)){
+        if self.count<self.inline.len(){self.inline[self.count]=entry;}
+        else{
+            if self.spill.is_empty(){self.spill.extend_from_slice(&self.inline);}
+            self.spill.push(entry);
+        }
+        self.count+=1;
+    }
+    pub(crate) fn as_slice(&self)->&[(usize,u64)]{
+        if self.count<=self.inline.len(){&self.inline[..self.count]}else{&self.spill}
+    }
+}
+
+/// Same authoritative asking, guard and journal lifetime as writes().
+/// Only its output representation changes.
+pub(crate) fn refresh_writes(start:usize,end:usize,guarded:bool)->Option<(u64,RefreshWrites)>{
+    writes_with(start,end,guarded,|j,first,last|{
+        let mut out=RefreshWrites::new();
+        if j.sync_epochs{
+            WRITTEN_EPOCHS.visit_after(first,last,0,|entry|out.push(entry));
+        }else{
+            for (&p,&w) in j.written.range(first..last){out.push((p,w));}
+        }
+        out
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn refresh_write_storage_matches_authoritative_epoch_records(){
+    let epochs=PageEpochs::new();
+    for i in [0,1,3,4,7,8,10,11,12,15,17,1023,1024,1027]{
+        epochs.set(i,(i+1) as u64);
+    }
+    for (first,last) in [(0,0),(1,2),(2,3),(0,8),(0,11),(0,20),(1019,1030)]{
+        for since in [0,5,1024]{
+            let expected=epochs.collect_after(first,last,since);
+            let mut got=RefreshWrites::new();
+            epochs.visit_after(first,last,since,|entry|got.push(entry));
+            assert_eq!(got.as_slice(),expected.as_slice());
+            assert_eq!(got.spill.is_empty(),expected.len()<=8);
+        }
+    }
 }
 
 /// Asks the same journal as [`writes`] when only the presence of a newer
