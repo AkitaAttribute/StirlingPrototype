@@ -14,9 +14,16 @@ static NEXT:AtomicU64=AtomicU64::new(1);
 pub(crate) struct LocalTables{
     keys:HashMap<std::sync::Arc<[[u32;3]]>,u64>,
     last:Option<(std::sync::Arc<[[u32;3]]>,u64)>,
+    words:Vec<[u32;3]>,
 }
 impl LocalTables{
-    pub(crate) fn clear(&mut self){self.keys.clear();self.last=None;}
+    pub(crate) fn clear(&mut self){self.keys.clear();self.last=None;self.words.clear();}
+    /// Scratch contains no persistent identity; read every record anew.
+    pub(crate) fn take_words(&mut self)->Vec<[u32;3]>{std::mem::take(&mut self.words)}
+    pub(crate) fn recycle_words(&mut self,mut words:Vec<[u32;3]>){
+        words.clear();
+        if words.capacity()<=4098 {self.words=words;}
+    }
     pub(crate) fn identity(&mut self,words:&[[u32;3]])->u64{
         // Exact standing-table match: no hash lookup, allocation or copy.
         // Mapping/shadow epochs remain in the caller's virtual-table key.
@@ -46,6 +53,16 @@ fn standing_table_identity_retains_exact_epoch_and_record_checks(){
     assert_eq!(cache.identity(&a),id);
     assert_ne!(cache.identity(&b),id);
     assert_eq!(cache.identity(&a),id);
+    let mut scratch=cache.take_words();
+    scratch.extend_from_slice(&a);
+    let capacity=scratch.capacity();
+    cache.recycle_words(scratch);
+    let mut scratch=cache.take_words();
+    assert!(scratch.is_empty());
+    assert_eq!(scratch.capacity(),capacity);
+    scratch.extend_from_slice(&b);
+    assert_ne!(cache.identity(&scratch),id);
+    cache.recycle_words(scratch);
     cache.clear();
     assert_ne!(cache.identity(&a),id);
 }
