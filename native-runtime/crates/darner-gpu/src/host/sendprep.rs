@@ -89,7 +89,7 @@ fn describe(runs: &[&HostList], hoisted: &[crate::texture::PreludeUpload]) -> Fo
         }
         for upload in d.prelude_uploads.iter().chain(&d.hoisted_uploads) { f.upload(upload); }
         for staging in &d.detiles { f.staging(staging); }
-        for &(_, at, n) in &d.writes { f.write(at, n); }
+        for &(at, _, n) in &d.writes { f.write(at, n); }
         for &(_, at, shape) in &d.backs { f.write(at, shape.guest_bytes()); }
         for back in &d.texture_backs {
             let (a, b) = back.range();
