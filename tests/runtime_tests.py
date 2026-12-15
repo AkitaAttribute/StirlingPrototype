@@ -7,6 +7,10 @@ import time
 from pathlib import Path
 
 GPU = [
+    "sendprep_admission_bounds_repeated_failures_and_recovers",
+    "sendprep_refresh_envelopes_cover_gaps_not_whole_allocations",
+    "strict_texture_reuse_never_substitutes_unrelated_materials",
+    "resident_texture_updates_keep_priority_across_repeated_notifications",
     "sendprep_balances_heavy_submissions_and_keeps_joined_boundaries",
     "sendprep_rejects_page_aliases_mutable_objects_and_unknown_work",
     "sendprep_rejects_reverse_and_write_write_hazards",

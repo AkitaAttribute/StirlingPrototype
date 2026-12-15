@@ -2680,6 +2680,17 @@ impl TextureQueue {
         self.update_same(index, write, |e| e.flags |= FLAG_SOON);
     }
 
+    // A known resident texture needs no new allocation. Preserve its
+    // urgent class across further writes; changed() otherwise clears the
+    // flag and a continuously updated texture may starve in the queue.
+    fn changed_resident(&mut self, index: u32, frame: u64, due: u64) {
+        if self.was_uploaded(index) || self.entry(index).is_some_and(|e| e.flags & FLAG_SOON != 0) {
+            self.changed_soon(index,frame,due);
+        } else {
+            self.changed(index,frame,due);
+        }
+    }
+
     /// Bytes of slot `index`'s memory that were mapped at its last upload
     /// (0: not uploaded, or all of it was).
     fn mapped(&self, index: u32) -> u64 {
@@ -4292,7 +4303,7 @@ impl HostHeap {
                 textures.changed_soon(slot, frame, frame + 1);
                 GONE_NEUTRAL[1].fetch_add(1, Relaxed);
             } else {
-                textures.changed(slot, frame, frame + 1);
+                textures.changed_resident(slot, frame, frame + 1);
             }
         }
         drop(gone);
@@ -7131,7 +7142,7 @@ impl HostHeap {
                                 noneutral::count(noneutral::Site::Later, class, noneutral::Way::Kept, None, false);
                             }
                         }
-                        if !self.sampler && meanwhile(keep_shown(), kin_shown, is_texture_view(&view)).hurry {
+                        if !self.sampler && hurry_replacement(kin_shown, is_texture_view(&view)) {
                             self.hurry(false);
                         }
                         drop(held);
@@ -7201,7 +7212,7 @@ impl HostHeap {
             }
             // Shown the neutral texture (or null) until the pass makes it:
             // hurried with `DARNER_KEEP_SHOWN=3`.
-            if later && !self.sampler && meanwhile(keep_shown(), kin_shown, is_texture_view(&view)).hurry {
+            if later && !self.sampler && hurry_replacement(kin_shown, is_texture_view(&view)) {
                 self.hurry(kin_shown.is_none());
             }
             self.quick_is(index, 0);
@@ -8935,8 +8946,30 @@ fn replaces_kept(before: noneutral::Before) -> bool {
 
 /// Whether `old` stays in a slot rewritten with `new` until `new`'s upload
 /// runs ([`keep_shown`], [`keep_checked`]).
+fn strict_texture_identity() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("STIRLING_TEXTURE_IDENTITY").is_none_or(|v| v != "0"))
+}
+
+fn exact_texture_reuse(kin: Kin) -> bool { kin == Kin::Same }
+
+#[cfg(test)]
+#[test]
+fn strict_texture_reuse_never_substitutes_unrelated_materials() {
+    assert!(exact_texture_reuse(Kin::Same));
+    for other in [Kin::Moved, Kin::Sized, Kin::Other, Kin::None] {
+        assert!(!exact_texture_reuse(other));
+    }
+}
+
 fn kept_meanwhile(old: &View, new: &View) -> bool {
-    match kin(old, new) {
+    let kin = kin(old, new);
+    if strict_texture_identity() {
+        // Shape, format or equal sampled ends are not content identity.
+        // An old unrelated material can be sampled for several frames.
+        return exact_texture_reuse(kin);
+    }
+    match kin {
         Kin::Same => true,
         Kin::Moved if keep_checked() => {
             let same = moved_whole(old, new);
@@ -9029,7 +9062,7 @@ fn rewritten(kin: Kin, kept: bool) {
 
 /// `DARNER_KEEP_SHOWN=3` ([`keep_shown`]).
 fn hurry_on() -> bool {
-    keep_shown() == 3
+    keep_shown() == 3 || strict_texture_identity()
 }
 
 /// What a texture slot written with a view of another texture does until
@@ -9055,6 +9088,14 @@ fn meanwhile(keep: u8, kin: Option<Kin>, new_texture: bool) -> Meanwhile {
     }
 }
 
+fn hurry_replacement(kin: Option<Kin>, texture: bool) -> bool {
+    if strict_texture_identity() {
+        texture && kin != Some(Kin::Same)
+    } else {
+        meanwhile(keep_shown(), kin, texture).hurry
+    }
+}
+
 /// Whether a hurry pass runs now ([`HostHeap::hurry_pass`]): slots are
 /// `pending`, the frame's own pass ran (`main_ran`; if not, it takes them
 /// first), and fewer than `most` hurry passes ran this frame.
@@ -9073,7 +9114,7 @@ fn recheck_share(max: usize) -> usize {
 /// one walks the queue as the frame's pass does.
 fn hurry_most() -> u32 {
     static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *MOST.get_or_init(|| std::env::var("DARNER_HURRY_PASSES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4))
+    *MOST.get_or_init(|| std::env::var("DARNER_HURRY_PASSES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if strict_texture_identity() { 1 } else { 4 }))
 }
 
 /// A heap's hurried texture slots ([`HostHeap::hurry_pass`]).
@@ -10827,6 +10868,21 @@ void main() {
         q.changed(3, 10, 10);
         q.written(20, 11, 0, false);
         assert_eq!(q.due(11, 100)[0].0, 20);
+    }
+
+    #[test]
+    fn resident_texture_updates_keep_priority_across_repeated_notifications() {
+        let mut q = TextureQueue::default();
+        q.written(1,1,0,false);
+        let write = q.due(1,8)[0].1;
+        q.done(1,write);
+        q.written(2,2,0,false);
+        q.changed_resident(1,2,3);
+        assert_ne!(q.entry(1).unwrap().flags & FLAG_SOON,0);
+        q.changed_resident(1,3,4);
+        assert_ne!(q.entry(1).unwrap().flags & FLAG_SOON,0);
+        q.changed_resident(2,3,4);
+        assert_eq!(q.entry(2).unwrap().flags & FLAG_SOON,0);
     }
 
     #[test]
