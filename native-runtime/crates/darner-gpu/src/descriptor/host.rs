@@ -2680,6 +2680,17 @@ impl TextureQueue {
         self.update_same(index, write, |e| e.flags |= FLAG_SOON);
     }
 
+    // A known resident texture needs no new allocation. Preserve its
+    // urgent class across further writes; changed() otherwise clears the
+    // flag and a continuously updated texture may starve in the queue.
+    fn changed_resident(&mut self, index: u32, frame: u64, due: u64) {
+        if self.was_uploaded(index) || self.entry(index).is_some_and(|e| e.flags & FLAG_SOON != 0) {
+            self.changed_soon(index,frame,due);
+        } else {
+            self.changed(index,frame,due);
+        }
+    }
+
     /// Bytes of slot `index`'s memory that were mapped at its last upload
     /// (0: not uploaded, or all of it was).
     fn mapped(&self, index: u32) -> u64 {
@@ -4291,13 +4302,8 @@ impl HostHeap {
             if !gone.is_empty() && gone.remove(&slot) {
                 textures.changed_soon(slot, frame, frame + 1);
                 GONE_NEUTRAL[1].fetch_add(1, Relaxed);
-            } else if textures.was_uploaded(slot) {
-                // A known resident texture whose bytes changed needs no
-                // new allocation. Give it the existing urgent queue class
-                // rather than letting speculative first uploads starve it.
-                textures.changed_soon(slot, frame, frame + 1);
             } else {
-                textures.changed(slot, frame, frame + 1);
+                textures.changed_resident(slot, frame, frame + 1);
             }
         }
         drop(gone);
@@ -7136,7 +7142,7 @@ impl HostHeap {
                                 noneutral::count(noneutral::Site::Later, class, noneutral::Way::Kept, None, false);
                             }
                         }
-                        if !self.sampler && meanwhile(keep_shown(), kin_shown, is_texture_view(&view)).hurry {
+                        if !self.sampler && hurry_replacement(kin_shown, is_texture_view(&view)) {
                             self.hurry(false);
                         }
                         drop(held);
@@ -7206,7 +7212,7 @@ impl HostHeap {
             }
             // Shown the neutral texture (or null) until the pass makes it:
             // hurried with `DARNER_KEEP_SHOWN=3`.
-            if later && !self.sampler && meanwhile(keep_shown(), kin_shown, is_texture_view(&view)).hurry {
+            if later && !self.sampler && hurry_replacement(kin_shown, is_texture_view(&view)) {
                 self.hurry(kin_shown.is_none());
             }
             self.quick_is(index, 0);
@@ -9078,7 +9084,15 @@ struct Meanwhile {
 fn meanwhile(keep: u8, kin: Option<Kin>, new_texture: bool) -> Meanwhile {
     Meanwhile {
         kept: kin.is_some_and(|kin| kin.kept(keep)),
-        hurry: (keep == 3 || strict_texture_identity()) && new_texture && kin != Some(Kin::Same),
+        hurry: keep == 3 && new_texture && kin != Some(Kin::Same),
+    }
+}
+
+fn hurry_replacement(kin: Option<Kin>, texture: bool) -> bool {
+    if strict_texture_identity() {
+        texture && kin != Some(Kin::Same)
+    } else {
+        meanwhile(keep_shown(), kin, texture).hurry
     }
 }
 
@@ -10854,6 +10868,21 @@ void main() {
         q.changed(3, 10, 10);
         q.written(20, 11, 0, false);
         assert_eq!(q.due(11, 100)[0].0, 20);
+    }
+
+    #[test]
+    fn resident_texture_updates_keep_priority_across_repeated_notifications() {
+        let mut q = TextureQueue::default();
+        q.written(1,1,0,false);
+        let write = q.due(1,8)[0].1;
+        q.done(1,write);
+        q.written(2,2,0,false);
+        q.changed_resident(1,2,3);
+        assert_ne!(q.entry(1).unwrap().flags & FLAG_SOON,0);
+        q.changed_resident(1,3,4);
+        assert_ne!(q.entry(1).unwrap().flags & FLAG_SOON,0);
+        q.changed_resident(2,3,4);
+        assert_eq!(q.entry(2).unwrap().flags & FLAG_SOON,0);
     }
 
     #[test]
