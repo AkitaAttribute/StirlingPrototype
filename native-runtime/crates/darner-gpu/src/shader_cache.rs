@@ -468,6 +468,24 @@ fn postfx_key(key: [u8; 32], strips: darner_shader::emit::Strips) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
+fn fog_rule_key(base: [u8; 32], applies: bool) -> [u8; 32] {
+    if !applies { return base; }
+    let mut hash = blake3::Hasher::new();
+    hash.update(&base);
+    hash.update(b"stirling-fog-classifier\0");
+    hash.update(env!("DARNER_FOG_RULE_HASH").as_bytes());
+    *hash.finalize().as_bytes()
+}
+
+#[cfg(test)]
+#[test]
+fn fog_classifier_cache_key_is_scoped() {
+    let key = [7; 32];
+    assert_eq!(fog_rule_key(key, false), key);
+    assert_ne!(fog_rule_key(key, true), key);
+    assert_ne!(fog_rule_key([8; 32], true), fog_rule_key(key, true));
+}
+
 fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool) -> Result<HostShader, String> {
     let masked = variant_masked(link.as_ref(), masked);
     use darner_shader::emit;
@@ -501,7 +519,8 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
         })
         .map_err(|e| e.to_string())
     };
-    let key = postfx_key(variant_key(build(), link.as_ref(), masked), strips);
+    let key = fog_rule_key(postfx_key(variant_key(build(), link.as_ref(), masked), strips),
+        emit::fog_tile_bounds::applies(container));
     let shader = match CACHE.get() {
         // A program with a loop limit of its own (`DARNER_SHADER_LOOP_LIMIT_OF`) has its own
         // key, the variant's with the limit; every other program keeps the one it had.

@@ -7,6 +7,10 @@ import time
 from pathlib import Path
 
 GPU = [
+    "sendprep_balances_heavy_submissions_and_keeps_joined_boundaries",
+    "sendprep_rejects_page_aliases_mutable_objects_and_unknown_work",
+    "sendprep_rejects_reverse_and_write_write_hazards",
+    "fog_classifier_cache_key_is_scoped",
     "take_before_waits_only_for_passes_opened_before_the_mark",
     "take_queued_leaves_open_passes_for_the_next_take",
     "take_inside_a_pass_does_not_wait_for_itself",
@@ -74,6 +78,8 @@ GPU = [
     "a_block_read_again_soon_gets_longer_windows_up_to_the_most",
 ]
 SHADER = [
+    "fog_classifier_patch_spans_and_exit_targets_are_exact",
+    "fog_classifier_unsigned_bounds_exclude_padding_and_preserve_list_capacity",
     "a_sum_of_halves_over_the_wave_is_the_consoles_tree_bit_for_bit",
     "a_later_half_wave_exchange_preserves_an_earlier_unread_result",
     "a_sum_of_halves_where_not_every_lane_runs_on_a_wave_of_64",

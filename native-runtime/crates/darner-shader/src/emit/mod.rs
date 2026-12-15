@@ -787,6 +787,7 @@ pub use mesh_link::{link_mesh, link_pixel, mesh_link_enabled, mesh_requires_link
 mod postfx;
 pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
 mod water_tile_append;
+pub mod fog_tile_bounds;
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
@@ -809,6 +810,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     if lower::host_max_wave() == 32 && c.digest == water_tile_append::CONTAINER_ID {
         water_tile_append::rewrite(&mut native)?;
     }
+    fog_tile_bounds::rewrite(container, &mut native);
     postfx::apply(&mut native);
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
