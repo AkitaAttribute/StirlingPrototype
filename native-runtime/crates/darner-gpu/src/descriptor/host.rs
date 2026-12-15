@@ -4291,6 +4291,11 @@ impl HostHeap {
             if !gone.is_empty() && gone.remove(&slot) {
                 textures.changed_soon(slot, frame, frame + 1);
                 GONE_NEUTRAL[1].fetch_add(1, Relaxed);
+            } else if textures.was_uploaded(slot) {
+                // A known resident texture whose bytes changed needs no
+                // new allocation. Give it the existing urgent queue class
+                // rather than letting speculative first uploads starve it.
+                textures.changed_soon(slot, frame, frame + 1);
             } else {
                 textures.changed(slot, frame, frame + 1);
             }
@@ -8935,8 +8940,30 @@ fn replaces_kept(before: noneutral::Before) -> bool {
 
 /// Whether `old` stays in a slot rewritten with `new` until `new`'s upload
 /// runs ([`keep_shown`], [`keep_checked`]).
+fn strict_texture_identity() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("STIRLING_TEXTURE_IDENTITY").is_none_or(|v| v != "0"))
+}
+
+fn exact_texture_reuse(kin: Kin) -> bool { kin == Kin::Same }
+
+#[cfg(test)]
+#[test]
+fn strict_texture_reuse_never_substitutes_unrelated_materials() {
+    assert!(exact_texture_reuse(Kin::Same));
+    for other in [Kin::Moved, Kin::Sized, Kin::Other, Kin::None] {
+        assert!(!exact_texture_reuse(other));
+    }
+}
+
 fn kept_meanwhile(old: &View, new: &View) -> bool {
-    match kin(old, new) {
+    let kin = kin(old, new);
+    if strict_texture_identity() {
+        // Shape, format or equal sampled ends are not content identity.
+        // An old unrelated material can be sampled for several frames.
+        return exact_texture_reuse(kin);
+    }
+    match kin {
         Kin::Same => true,
         Kin::Moved if keep_checked() => {
             let same = moved_whole(old, new);
@@ -9029,7 +9056,7 @@ fn rewritten(kin: Kin, kept: bool) {
 
 /// `DARNER_KEEP_SHOWN=3` ([`keep_shown`]).
 fn hurry_on() -> bool {
-    keep_shown() == 3
+    keep_shown() == 3 || strict_texture_identity()
 }
 
 /// What a texture slot written with a view of another texture does until
@@ -9051,7 +9078,7 @@ struct Meanwhile {
 fn meanwhile(keep: u8, kin: Option<Kin>, new_texture: bool) -> Meanwhile {
     Meanwhile {
         kept: kin.is_some_and(|kin| kin.kept(keep)),
-        hurry: keep == 3 && new_texture && kin != Some(Kin::Same),
+        hurry: (keep == 3 || strict_texture_identity()) && new_texture && kin != Some(Kin::Same),
     }
 }
 
@@ -9073,7 +9100,7 @@ fn recheck_share(max: usize) -> usize {
 /// one walks the queue as the frame's pass does.
 fn hurry_most() -> u32 {
     static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *MOST.get_or_init(|| std::env::var("DARNER_HURRY_PASSES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4))
+    *MOST.get_or_init(|| std::env::var("DARNER_HURRY_PASSES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if strict_texture_identity() { 1 } else { 4 }))
 }
 
 /// A heap's hurried texture slots ([`HostHeap::hurry_pass`]).

@@ -11530,22 +11530,36 @@ impl Host {
     /// Prepare and publish at most two closed groups under one submission
     /// lock. Existing mandatory dependency cuts above take precedence.
     fn send_prepared_groups(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
-        let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-        if !sendprep::worthwhile(&runs) || order.iter().enumerate().any(|(i, x)| order[..i].contains(x)) {
-            drop(runs);
+        // A failed speculative plan must not move heap claims, wait for
+        // texture passes, or hold the ordered submission mutex. The previous
+        // build attempted this 501,822 times and split only three groups.
+        if !sendprep::admit(crate::frame::current()) {
             self.send_late(lists, order, parts);
             return;
         }
+        let began = std::time::Instant::now();
+        let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
+        let candidate = if order.iter().enumerate().any(|(i, x)| order[..i].contains(x)) {
+            None
+        } else {
+            sendprep::cut(&runs, parts)
+        };
+        let Some(candidate) = candidate else {
+            sendprep::record(order.len(), 0, began.elapsed());
+            drop(runs);
+            self.send_late(lists, order, parts);
+            return;
+        };
         if coming_at_submit() {
             for run in &runs { run.take_coming(); }
         }
-        let began = std::time::Instant::now();
         let submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        // Claim the heap pass once, before examining the complete footprint.
+        // A candidate is only a hint: the full footprint including freshly
+        // claimed heap and texture work must still validate under the lock.
         if heap_order::on() {
             heap_order::take_into(runs[0], runs.iter().any(|r| r.deferred().skipped_heap_pass));
         }
-        let mut cut = sendprep::cut(&runs, parts);
+        let mut cut = sendprep::safe(&runs[..candidate], &runs[candidate..], &[]).then_some(candidate);
         // Claim exactly the original whole submission's upload frontier.
         // No second group may claim later passes or move them ahead of work.
         let hoisted = if cut.is_some() && crate::texture::hoist::on() {

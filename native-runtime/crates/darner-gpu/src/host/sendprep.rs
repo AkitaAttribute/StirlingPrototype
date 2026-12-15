@@ -14,6 +14,9 @@ struct Footprint {
     reads: Vec<Range>,
     writes: Vec<Range>,
     mutable: Vec<usize>,
+    // Merge actual refresh envelopes per shadow; using the entire shadow
+    // can turn unrelated constant-buffer views into multi-GB dependencies.
+    refreshes: std::collections::HashMap<usize, Range>,
     unknown: bool,
 }
 
@@ -31,14 +34,49 @@ fn weight(run: &HostList) -> usize {
         }
     })
 }
-pub(super) fn worthwhile(runs: &[&HostList]) -> bool {
-    if runs.len() < 2 { return false; }
-    let mut w = 0usize;
-    for run in runs {
-        w = w.saturating_add(weight(run));
-        if w >= MIN_WEIGHT { return true; }
+// Keep work bounded even when game lists repeatedly contain hazards. A
+// low-yield scene is sampled again periodically; a successful cut restores
+// normal admission. This never gates the ordinary submission path.
+#[derive(Default)]
+struct Admission {
+    frame: u64,
+    attempts: u8,
+    misses: u8,
+    retry_at: u64,
+}
+impl Admission {
+    fn admit(&mut self, frame: u64) -> bool {
+        if self.frame != frame {
+            self.frame = frame;
+            self.attempts = 0;
+        }
+        if frame < self.retry_at || self.attempts >= 2 { return false; }
+        self.attempts += 1;
+        true
     }
-    false
+    fn result(&mut self, cut: bool, elapsed: Duration) {
+        if cut {
+            self.misses = 0;
+            self.retry_at = 0;
+        } else {
+            self.misses = self.misses.saturating_add(1);
+            if self.misses >= 8 {
+                self.retry_at = self.frame.saturating_add(8);
+            }
+        }
+        if elapsed >= Duration::from_micros(350) {
+            self.attempts = 2;
+        }
+    }
+}
+thread_local! {
+    static ADMISSION: std::cell::RefCell<Admission> = std::cell::RefCell::new(Admission::default());
+}
+pub(super) fn admit(frame: u64) -> bool {
+    ADMISSION.with(|a| a.borrow_mut().admit(frame))
+}
+fn unknown(step: &Step) -> bool {
+    matches!(step, Step::Run(_) | Step::Host(..) | Step::GpuOwned(..))
 }
 impl Footprint {
     fn read(&mut self, at: usize, len: usize) { self.reads.push(page_range(at, len)); }
@@ -58,6 +96,7 @@ impl Footprint {
             let input = std::mem::take(r);
             super::join_ranges(r, input);
         };
+        self.reads.extend(self.refreshes.values().copied());
         merge(&mut self.reads);
         merge(&mut self.writes);
         self.mutable.sort_unstable();
@@ -73,18 +112,32 @@ fn describe(runs: &[&HostList], hoisted: &[crate::texture::PreludeUpload]) -> Fo
             match step {
                 Step::Copy(dst, src, n) => { f.read(*src, *n); f.read(*dst, *n); f.write(*dst, *n); }
                 Step::Fill(_, src, n, _) => f.read(*src, *n),
-                Step::Refresh(shadow, _, _) => {
-                    // Full shadow span also covers any widened Batch envelope.
-                    f.object(shadow);
-                    let (at, len) = shadow.span();
-                    f.read(at as usize, len as usize);
+                Step::Refresh(shadow, at, n) => {
+                    // Batch::add widens per-copy refreshes to an envelope.
+                    // Match that envelope rather than the allocation extent.
+                    let key = Arc::as_ptr(shadow) as usize;
+                    let (a,b) = page_range(*at,*n);
+                    if a < b {
+                        let span = f.refreshes.entry(key).or_insert((a,b));
+                        span.0 = span.0.min(a);
+                        span.1 = span.1.max(b);
+                    }
+                    // Carded refreshes use the ordered sender's owned upload
+                    // snapshots. Non-carded shadows remain shared CPU memory.
+                    if !shadow.carded() { f.object(shadow); }
                 }
                 Step::GpuWrite(shadow, at, n) => { f.object(shadow); f.write(*at, *n); }
                 Step::Texture(staging) => f.staging(staging),
                 Step::Plane((at, n), _) => f.read(*at, *n),
-                // Callbacks, placed copy forwarding and lazy ownership have
-                // ordering requirements not described by the address alone.
-                Step::Run(_) | Step::Host(..) | Step::Placed(_) | Step::GpuOwned(..) => f.unknown = true,
+                // Placed copies can forward bytes across lists; overlapping
+                // source/destination and destination identity forbid a cut.
+                // Disjoint placed copies keep their existing GPU barriers.
+                Step::Placed(p) => {
+                    f.read(p.src,p.len); f.read(p.dst,p.len);
+                    f.write(p.dst,p.len); f.object(&p.shadow);
+                }
+                // Arbitrary callbacks and lazy ownership cannot be summarized.
+                Step::Run(_) | Step::Host(..) | Step::GpuOwned(..) => { f.unknown = true; return f; }
             }
         }
         for upload in d.prelude_uploads.iter().chain(&d.hoisted_uploads) { f.upload(upload); }
@@ -117,7 +170,30 @@ fn independent(a: &Footprint, b: &Footprint) -> bool {
         && !overlap(&a.writes, &b.writes)
 }
 pub(super) fn safe(a: &[&HostList], b: &[&HostList], hoisted: &[crate::texture::PreludeUpload]) -> bool {
-    independent(&describe(a, hoisted), &describe(b, &[]))
+    let a = describe(a, hoisted);
+    if a.unknown { return false; }
+    let b = describe(b, &[]);
+    if !independent(&a,&b) { return false; }
+    // Virtual disjointness alone is insufficient: either half may write
+    // physical pages also visible through the other half's guest address.
+    // Bound the alias proof; large write ranges use the original path.
+    alias_safe(&a,&b) && alias_safe(&b,&a)
+}
+fn alias_safe(a: &Footprint, b: &Footprint) -> bool {
+    const MAX_PAGES: usize = 512;
+    let pages = a.writes.iter().fold(0usize, |n,(lo,hi)| n.saturating_add((hi-lo)/PAGE));
+    if pages > MAX_PAGES { return false; }
+    for &(lo,hi) in &a.writes {
+        for at in (lo..hi).step_by(PAGE) {
+            for alias in crate::inplace::pages_of(at) {
+                let end = alias.saturating_add(PAGE);
+                if super::touches(&b.reads,alias,end) || super::touches(&b.writes,alias,end) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 fn candidates(weights: &[usize], parts: &[usize]) -> Vec<usize> {
     let total = weights.iter().fold(0usize, |a, b| a.saturating_add(*b));
@@ -136,11 +212,25 @@ fn candidates(weights: &[usize], parts: &[usize]) -> Vec<usize> {
     possible.into_iter().take(4).map(|(_, at)| at).collect()
 }
 pub(super) fn cut(runs: &[&HostList], parts: &[usize]) -> Option<usize> {
-    let weights: Vec<_> = runs.iter().map(|r| weight(r)).collect();
-    candidates(&weights, parts).into_iter().find(|&at| safe(&runs[..at], &runs[at..], &[]))
+    // Bail out before allocating footprints when any step cannot be
+    // modeled. Bound the scan and check only the best-balanced boundary;
+    // repeated candidate scans dominated the failed previous planner.
+    let mut steps = 0usize;
+    let mut weights = Vec::with_capacity(runs.len());
+    for run in runs {
+        let d = run.deferred();
+        steps = steps.saturating_add(d.copies.len());
+        if steps > 8192 || !d.back_wanted.is_empty() || d.copies.iter().any(unknown) {
+            return None;
+        }
+        drop(d);
+        weights.push(weight(run));
+    }
+    candidates(&weights, parts).into_iter().take(1).find(|&at| safe(&runs[..at], &runs[at..], &[]))
 }
 static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 pub(super) fn record(total: usize, front: usize, elapsed: Duration) {
+    ADMISSION.with(|a| a.borrow_mut().result(front != 0, elapsed));
     STATS[0].fetch_add(1, Relaxed);
     STATS[1].fetch_add(u64::from(front != 0), Relaxed);
     STATS[2].fetch_add(front as u64, Relaxed);
@@ -157,6 +247,36 @@ pub(super) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sendprep_admission_bounds_repeated_failures_and_recovers() {
+        let mut a = Admission::default();
+        for frame in 1..=4 {
+            for _ in 0..2 {
+                assert!(a.admit(frame));
+                a.result(false,Duration::from_micros(10));
+            }
+            assert!(!a.admit(frame));
+        }
+        assert!(!a.admit(5));
+        assert!(!a.admit(11));
+        assert!(a.admit(12));
+        a.result(true,Duration::from_micros(10));
+        assert!(a.admit(12));
+        a.result(false,Duration::from_micros(500));
+        assert!(!a.admit(12));
+        assert!(a.admit(13));
+    }
+    #[test]
+    fn sendprep_refresh_envelopes_cover_gaps_not_whole_allocations() {
+        let mut a = Footprint::default();
+        a.refreshes.insert(1,(PAGE,3*PAGE));
+        a.seal();
+        let mut b = Footprint::default();
+        b.write(2*PAGE,1); b.seal();
+        assert!(!independent(&a,&b));
+        b.writes.clear(); b.write(4*PAGE,1); b.seal();
+        assert!(independent(&a,&b));
+    }
     #[test]
     fn sendprep_balances_heavy_submissions_and_keeps_joined_boundaries() {
         assert!(candidates(&[20, 20], &[]).is_empty());

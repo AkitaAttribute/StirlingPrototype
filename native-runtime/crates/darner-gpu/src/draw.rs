@@ -1547,7 +1547,12 @@ const PAINTED: u8 = u8::MAX;
 /// written again. A look reads 48 KiB.
 fn painted_every() -> u64 {
     static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *EVERY.get_or_init(|| std::env::var("DARNER_PAINTED_EVERY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(120))
+    *EVERY.get_or_init(|| {
+        let configured = std::env::var("DARNER_PAINTED_EVERY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0u64).min(120);
+        // Only already identified painted addresses use this cadence.
+        // At 12 FPS eight frames left incorrect contents visible for ~0.67s.
+        if configured == 0 { 0 } else { configured.min(2) }
+    })
 }
 
 /// The memory (start addresses) of textures a look found painted, with
