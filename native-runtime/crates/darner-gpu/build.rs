@@ -262,6 +262,13 @@ fn main() {
     files(&source, &mut all);
     all.sort();
     let mut hash = blake3::Hasher::new();
+    // The fog rule is scoped to one container; hash its implementation
+    // independently. Remove only the exact two dispatch lines from the
+    // shared translator fingerprint. Any other translator change still
+    // changes the base key, including changes to the dispatch itself.
+    let fog_rule = source.join("emit/fog_tile_bounds.rs");
+    let fog_bytes = std::fs::read(&fog_rule).expect("fog rule source");
+    println!("cargo:rustc-env=DARNER_FOG_RULE_HASH={}", blake3::hash(&fog_bytes).to_hex());
     for path in &all {
         println!("cargo:rerun-if-changed={}", path.display());
         // Names and line endings as they are in every checkout.
@@ -270,8 +277,13 @@ fn main() {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let text =
+        let mut text =
             String::from_utf8_lossy(&std::fs::read(path).unwrap_or_default()).replace('\r', "");
+        if *path == fog_rule { continue; }
+        if *path == source.join("emit/mod.rs") {
+            text = text.replace("pub mod fog_tile_bounds;\n", "")
+                .replace("    fog_tile_bounds::rewrite(container, &mut native);\n", "");
+        }
         let bytes = if name == "Cargo.lock" {
             locked(&text, "darner-shader")
         } else if name.ends_with("_tests.rs") && tests_only(path) {

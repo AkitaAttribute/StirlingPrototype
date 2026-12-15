@@ -8739,6 +8739,7 @@ fn late_line(frames: f64) {
     if !late() {
         return;
     }
+    sendprep::line(frames);
     let sends: Vec<f64> = SEND_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     let [shows, show_us, behind] = [0, 1, 2].map(|i| SHOWN_SENT[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if shows > 0.0 {
@@ -8988,6 +8989,7 @@ fn recycled(
 }
 mod send;
 pub(crate) mod split2;
+mod sendprep;
 pub(crate) use send::{goes_as_words, own as own_sends, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
@@ -11518,10 +11520,81 @@ impl Host {
             }
             return;
         }
-        self.send_late(lists, order, parts);
+        if split2::on() && order.len() >= 2 {
+            self.send_prepared_groups(lists, order, parts);
+        } else {
+            self.send_late(lists, order, parts);
+        }
     }
 
-    fn send_late(&self, mut lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
+    /// Prepare and publish at most two closed groups under one submission
+    /// lock. Existing mandatory dependency cuts above take precedence.
+    fn send_prepared_groups(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
+        let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
+        if !sendprep::worthwhile(&runs) || order.iter().enumerate().any(|(i, x)| order[..i].contains(x)) {
+            drop(runs);
+            self.send_late(lists, order, parts);
+            return;
+        }
+        if coming_at_submit() {
+            for run in &runs { run.take_coming(); }
+        }
+        let began = std::time::Instant::now();
+        let submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // Claim the heap pass once, before examining the complete footprint.
+        if heap_order::on() {
+            heap_order::take_into(runs[0], runs.iter().any(|r| r.deferred().skipped_heap_pass));
+        }
+        let mut cut = sendprep::cut(&runs, parts);
+        // Claim exactly the original whole submission's upload frontier.
+        // No second group may claim later passes or move them ahead of work.
+        let hoisted = if cut.is_some() && crate::texture::hoist::on() {
+            let before = runs.iter().map(|r| r.deferred().upload_mark.unwrap_or(u64::MAX)).max().unwrap_or(0);
+            let uploads = crate::texture::hoist::take(before);
+            if let Some(at) = cut {
+                if !sendprep::safe(&runs[..at], &runs[at..], &uploads) { cut = None; }
+            }
+            Some(uploads)
+        } else { None };
+        drop(runs);
+        let total = order.len();
+        let (lists, order, submitted, hoisted) = if let Some(at) = cut {
+            match split(lists, order, at) {
+                Ok([(first, front), (second, back)]) => {
+                    let a: Vec<_> = parts.iter().copied().filter(|&p| p < at).collect();
+                    let b: Vec<_> = parts.iter().copied().filter(|&p| p > at).map(|p| p - at).collect();
+                    sendprep::record(total, at, began.elapsed());
+                    let Some((guard, _)) = self.send_late_ordered(first, front, &a, Some(submitted), false, hoisted) else {
+                        crate::list::recycle(second, &back);
+                        return;
+                    };
+                    if let Some((guard, apart)) = self.send_late_ordered(second, back, &b, Some(guard), false, Some(Vec::new())) {
+                        drop(guard);
+                        self.finish_late(apart);
+                    }
+                    return;
+                }
+                Err((lists, order)) => (lists, order, submitted, hoisted),
+            }
+        } else { (lists, order, submitted, hoisted) };
+        sendprep::record(total, 0, began.elapsed());
+        if let Some((guard, apart)) = self.send_late_ordered(lists, order, parts, Some(submitted), false, hoisted) {
+            drop(guard);
+            self.finish_late(apart);
+        }
+    }
+
+    fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
+        if let Some((submitted, apart)) = self.send_late_ordered(lists, order, parts, None, true, None) {
+            drop(submitted);
+            self.finish_late(apart);
+        }
+    }
+
+    fn send_late_ordered<'a>(&'a self, mut lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize],
+        guard: Option<std::sync::MutexGuard<'a, u64>>, claim_heap: bool,
+        hoisted: Option<Vec<crate::texture::PreludeUpload>>,
+    ) -> Option<(std::sync::MutexGuard<'a, u64>, bool)> {
         // (Behind a published present, or whatever was published behind
         // it and is not sent yet: published too, [`present_sent`].)
         let behind_present = !split_send() && present_sent() && sends_pending();
@@ -11531,12 +11604,12 @@ impl Host {
         let apart = split_send() || behind_present;
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit(&runs, parts, true, apart)
+            self.submit_ordered(&runs, parts, true, apart, guard, claim_heap, hoisted)
         };
         let Some((mut submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
             crate::list::recycle(lists, &order);
-            return;
+            return None;
         };
         let after = std::time::Instant::now();
         let told = !sent.writes.is_empty();
@@ -11588,7 +11661,12 @@ impl Host {
         } else {
             LINE_MOVED.notify_one();
         }
-        drop(submitted);
+        AFTER_SEND.fetch_add(after.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        Some((submitted, apart))
+    }
+
+    fn finish_late(&self, apart: bool) {
+        let after = std::time::Instant::now();
         // Published or relay with `DARNER_ASYNC_LAND` (default on): the helper
         // thread resets landed lists and buries retired objects on every landing
         // poke ([`late_helper`]), keeping ~2.3-3.8 ms/frame of command-allocator
@@ -12022,6 +12100,14 @@ impl Host {
         late: bool,
         publish: bool,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        self.submit_ordered(runs, parts, late, publish, None, true, None)
+    }
+
+    fn submit_ordered<'a>(
+        &'a self, runs: &[&HostList], parts: &[usize], late: bool, publish: bool,
+        guard: Option<std::sync::MutexGuard<'a, u64>>, claim_heap: bool,
+        hoisted_override: Option<Vec<crate::texture::PreludeUpload>>,
+    ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
         // With `DARNER_COMING_AT_SUBMIT=1`, what the heap pass beside the
         // recording finds is waited for here, ahead of the submission lock,
         // and not at the list's close, where a recording thread waited for
@@ -12064,7 +12150,7 @@ impl Host {
             PRELOCK_PLAN_NS.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         next("submit: the submission lock");
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut submitted = guard.unwrap_or_else(|| self.submitted.lock().unwrap_or_else(|e| e.into_inner()));
         // What goes to the queue from here goes behind what was published
         // (with `DARNER_SUBMIT_SPLIT` unset nothing ever is, and this
         // returns at once).
@@ -12075,7 +12161,7 @@ impl Host {
         // buffer passes found, once the passes this submission's lists may
         // have skipped have ended, go in front of its first list's steps,
         // before anything plans or asks about them (`heap_order`).
-        if let Some(first) = runs.first()
+        if claim_heap && let Some(first) = runs.first()
             && heap_order::on()
         {
             if heap_order::take_into(first, runs.iter().any(|r| r.deferred().skipped_heap_pass)) {
@@ -12391,7 +12477,9 @@ impl Host {
         // (Our list of steps done on the card, if any, samples no title
         // texture.)
         let first_title_run = usize::from(own.is_some());
-        let mut hoisted = if crate::texture::hoist::on() {
+        let mut hoisted = if let Some(uploads) = hoisted_override {
+            uploads
+        } else if crate::texture::hoist::on() {
             let before = runs[first_title_run.min(runs.len())..]
                 .iter()
                 .map(|r| r.deferred().upload_mark.unwrap_or(u64::MAX))
