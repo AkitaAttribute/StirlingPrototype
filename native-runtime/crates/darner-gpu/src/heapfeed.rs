@@ -180,6 +180,16 @@ pub(crate) fn send(host:&crate::host::Host,batch:Pending){
         for &(dst,src,len) in &copies{
             upload.list.CopyBufferRegion(&shadow.buffer,dst as u64,&upload.resource,src as u64,len as u64);
         }
+        // Publish the copied bytes to any alternate placed element grids
+        // before the consuming lists. A global aliasing barrier names all
+        // placements without holding per-view references on the upload list.
+        let alias=D3D12_RESOURCE_BARRIER{
+            Type:D3D12_RESOURCE_BARRIER_TYPE_ALIASING,Flags:D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous:D3D12_RESOURCE_BARRIER_0{Aliasing:std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER{
+                pResourceBefore:std::mem::ManuallyDrop::new(None),pResourceAfter:std::mem::ManuallyDrop::new(None)
+            })}
+        };
+        crate::barstat::rb(&upload.list,&[alias]);
         upload.list.Close().unwrap_or_else(|e|crate::host::fail(format_args!("heap feed close: {e}")));
         let list:ID3D12CommandList=upload.list.cast().unwrap_or_else(|e|crate::host::fail(format_args!("heap feed list: {e}")));
         std::sync::atomic::fence(Ordering::SeqCst);
@@ -194,6 +204,26 @@ pub(crate) fn send(host:&crate::host::Host,batch:Pending){
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn warp_heap_feed_preserves_gpu_written_gaps(){
+        let _turn=crate::indirect::tests::warp_turn();
+        let device=crate::inplace::tests::warp().expect("WARP device");
+        let mut heap:Option<ID3D12Heap>=None;
+        let desc=D3D12_HEAP_DESC{SizeInBytes:65536,Properties:D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()},Alignment:0,Flags:D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS};
+        unsafe{device.CreateHeap(&desc,&mut heap)}.unwrap();
+        let heap=heap.unwrap();
+        let gpu=crate::heap_twin::place_plain(&device,&heap,0,65536).unwrap();
+        let mut rig=crate::inplace::Rig::new(&device).unwrap();
+        rig.store(&gpu,0,&[0x40;64]).unwrap();
+        let mut pending=Pending::default();
+        pending.insert(0,&[1;16]);pending.insert(8,&[2;8]);pending.insert(32,&[3;16]);
+        let mut bytes=vec![0;pending.len()];
+        for (dst,src,n) in pending.pack(|at,part|bytes[at..at+part.len()].copy_from_slice(part)){
+            rig.store(&gpu,dst as u64,&bytes[src..src+n]).unwrap();
+        }
+        let got=rig.fetch(&gpu,0,64).unwrap();
+        assert_eq!(&got[..8],&[1;8]);assert_eq!(&got[8..16],&[2;8]);assert_eq!(&got[16..32],&[0x40;16]);assert_eq!(&got[32..48],&[3;16]);assert_eq!(&got[48..],&[0x40;16]);
+    }
     #[test]fn clips_to_registered_graphics_heap(){
         assert_eq!(clip(90,20,(100,200)),Some((100,10)));assert_eq!(clip(190,20,(100,200)),Some((190,10)));
         assert_eq!(clip(90,10,(100,200)),None);assert_eq!(clip(120,0,(100,200)),None);assert_eq!(clip(usize::MAX,2,(100,200)),None);

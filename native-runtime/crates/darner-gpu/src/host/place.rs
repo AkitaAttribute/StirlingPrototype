@@ -532,12 +532,30 @@ impl HostList {
         if !on() && fed_to.is_none() && fed_from.is_none() {return false;}
         let Some(host) = host() else {return false;};
         let Some(to) = fed_to.or_else(||crate::shadow::peek(dst as u64, len as u64).filter(|s| !s.in_place())) else {
+            // The destination has no separate GPU copy (or is directly
+            // CPU-backed). The fed source's GPU bytes, not its stale guest
+            // mirror, must land after this list's fence.
+            if let Some(from)=fed_from {
+                if len==0{return true;}
+                let buffer=host.read_back(len as u64).unwrap_or_else(||fail(format_args!("fed buffer readback allocation {len}")));
+                // SAFETY: recorded at the original command position; both
+                // GPU ranges are live and the readback is retained by the list.
+                unsafe{
+                    wait_for_all(host,self);
+                    self.list.CopyBufferRegion(buffer.resource(),0,&from.buffer,from.offset(src as u64),len as u64);
+                    wait_for_all(host,self);
+                }
+                self.defer_read_back(buffer,dst as *mut u8,crate::resource::ReadbackRows{row:len,rows:1,depth:1,pitch:len,slice_pitch:len});
+                self.note_batch_write(dst as u64,len as u64);
+                self.changed_something();
+                return true;
+            }
             return false;
         };
         let own = fed_from.or_else(||shaders_own(src, len));
         let scratch = match &own {
             Some(_) => None,
-            None if len <= MOST => match self.scratch_at(len as u64) {
+            None if len <= MOST || to.is_fed() => match self.scratch_at(len as u64) {
                 Some(scratch) => Some(scratch),
                 None => return false,
             },
