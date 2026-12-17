@@ -1230,7 +1230,7 @@ impl Written {
                 // As a copy at submission is done (`Step::Copy`): pages that
                 // are not there are skipped, written pages are told.
                 #[cfg(windows)]
-                crate::host::copy_mapped(at, src as *const u8, bytes, true);
+                {crate::host::copy_mapped(at, src as *const u8, bytes, true);crate::heapfeed::layer_wrote(at as usize,bytes);}
                 // SAFETY: without a host GPU nothing else maps title memory;
                 // both ranges were checked against their buffers when recorded.
                 #[cfg(not(windows))]
@@ -1292,6 +1292,8 @@ impl Written {
             #[cfg(windows)]
             windows_sys::Win32::System::Threading::WakeByAddressAll(at.cast());
         }
+        #[cfg(windows)]
+        crate::heapfeed::layer_wrote(at as usize,bytes);
         // A fence's value: the events waiting for it are set.
         crate::fence::written(at as usize, bytes);
     }

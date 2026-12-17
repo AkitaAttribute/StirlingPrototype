@@ -2319,6 +2319,7 @@ pub(crate) fn producer_wrote(at: usize, len: usize) {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    crate::heapfeed::layer_wrote(at,len);
     if len == 0 {
         return;
     }
@@ -5613,6 +5614,7 @@ pub(crate) static WRITTEN: [std::sync::atomic::AtomicU64; 4] = [const { std::syn
 /// takes the guards' lock, then, alone, the lock of the ranges kept for
 /// the texture pass.
 pub fn title_memory_written(at: usize, len: usize, pages: bool) {
+    crate::heapfeed::layer_wrote(at,len);
     use std::sync::atomic::Ordering::Relaxed;
     if len == 0 {
         return;

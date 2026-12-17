@@ -120,3 +120,7 @@ Expanded live HostList first_use/used positive texture membership cache from eig
 
 ## 2026-12-17 — VODKA producer hook regression sync
 Sync producer bridge from playable commit 5bff03997e117f22d3e1d34287b45a865c23f482. Full GPU-resident heap replacement remains incomplete; do not infer an FPS gain. Producer hook path opt-in until validated. Existing regression workflow preserved.
+
+
+## 2026-12-17 — Producer-fed data plane regression sync
+Synced device-local shared graphics buffer, immutable byte snapshots, ordered GPU upload and fence-retired staging from playable 87194e7. Added direct tests of overlap, cut isolation, exclusion and random differential replay. Gameplay visual correctness and actual FPS still require hardware validation.
