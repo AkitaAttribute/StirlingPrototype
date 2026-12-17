@@ -129,6 +129,8 @@ pub mod heap_hooks;
 #[cfg(windows)]
 pub mod heapfeed;
 #[cfg(windows)]
+mod heapfeed_pending;
+#[cfg(windows)]
 mod host;
 #[cfg(windows)]
 pub use host::{settings_pad_capture, settings_pad_key};
@@ -272,6 +274,7 @@ pub fn heap_twin_layout(total: usize, prefix: usize, kind: u32) {
 #[cfg(windows)]
 pub fn heap_twin_wanted() -> Option<(u32, usize)> {
     let layout=heap_twin::wanted()?;
+    if heapfeed::armed(){return None;}
     if !crate::stirling_heap_events::use_private_heap(crate::heap_hooks::working()){
         static SAID:std::sync::Once=std::sync::Once::new();
         SAID.call_once(||tracing::info!(target:"stirling::descriptor", "verified descriptor hooks select section-backed graphics heap instead of private heap twin"));

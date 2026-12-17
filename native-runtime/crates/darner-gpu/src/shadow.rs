@@ -8215,6 +8215,10 @@ impl Shadow {
     /// A placed buffer for title memory `[start, start + len)`. The ordinary
     /// copy machinery skips it. Direct backing shares the title's bytes;
     /// the twin is refreshed separately by `crate::heap_twin`.
+    pub(crate) fn fed(placed:crate::inplace::Placed,start:u64,len:u64)->Arc<Shadow>{
+        Arc::new(Self::placed(placed,start,len,false))
+    }
+
     fn placed(placed: crate::inplace::Placed, start: u64, len: u64, window: bool) -> Shadow {
         let backing = placed.backing;
         crate::host::name(&placed.buffer, || match backing {
@@ -8254,7 +8258,7 @@ impl Shadow {
     fn refresh_as(self: &Arc<Self>, list: &HostList, address: u64, len: u64, read: Option<crate::winreads::Kind>) {
         // Placed in the graphics heap's twin (`crate::heap_twin`): brought up
         // to date before each submission, whole.
-        if self.place.is_some() && crate::heap_twin::contains(self.start, self.len) {
+        if self.place.is_some() && (crate::heap_twin::contains(self.start, self.len) || crate::heapfeed::peek(self.start,self.len).is_some_and(|fed|Arc::ptr_eq(&fed,self))) {
             return;
         }
         let len = len.min(self.start + self.len - address);
@@ -12286,6 +12290,7 @@ fn take_longer() -> bool {
 
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    if let Some(fed)=crate::heapfeed::peek(address,len){return Some(fed);}
     let end = address.checked_add(len.max(1))?;
     let state = buffers_read();
     let key = state.find(address, end)?;
@@ -12445,6 +12450,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 }
 
 fn lookup_buffer(address: u64, len: u64) -> BufferHit {
+    // One buffer identity and offset for every view of the fed heap, including root views.
+    if let Some(fed)=crate::heapfeed::holding(address,len){return BufferHit::Found(Some(fed));}
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return BufferHit::Found(Some(shadow));

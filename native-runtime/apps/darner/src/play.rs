@@ -2872,6 +2872,8 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // Use title descriptor write notifications where the executable can be verified.
     // Unrecognized executable builds and unhooked writes retain page/guard fallback.
     s.insert("DARNER_HEAP_HOOKS".to_owned(), "1".to_owned());
+    // Default to the verified producer-fed heap; retain explicit A/B override.
+    s.entry("STIRLING_HEAP_PRODUCERS".to_owned()).or_insert_with(||std::env::var("STIRLING_HEAP_PRODUCERS").unwrap_or_else(|_|"1".to_owned()));
     s.insert("DARNER_HEAP_HOOKS_STRICT".to_owned(), "0".to_owned());
     s.insert("DARNER_SHARED_TABLES".to_owned(), "1".to_owned());
     s.insert("DARNER_SAME_TABLES".to_owned(), "1".to_owned());

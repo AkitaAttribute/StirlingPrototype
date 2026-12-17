@@ -6984,6 +6984,7 @@ struct Handoff {
     /// The title's submission count its lists need in the graphics heap's
     /// twin (`crate::heap_twin::needed`; 0 without the twin).
     twin_needed: u64,
+    heap_feed: crate::heapfeed_pending::Pending,
 }
 
 // SAFETY: D3D12 objects are free-threaded; a handoff is touched by the
@@ -11818,6 +11819,7 @@ impl Host {
         crate::descriptor::make_waiting();
         // What the CPU wrote in the twinned graphics heap, up before the
         // lists run (`crate::heap_twin`, `DARNER_HEAP_TWIN`; nothing without).
+        crate::heapfeed::send(self,std::mem::take(&mut h.heap_feed));
         crate::heap_twin::sync(h.twin_needed);
         // The slots its steps on the card fill, after the records.
         if let Some(slots) = h.slots.take() {
@@ -12572,7 +12574,7 @@ impl Host {
             // A late submission may admit new owners once earlier eager landings
             // are clear. Do not trap memory that a previous landing can read.
             let ownership_quiet = !late || { let active = line(); active.line.is_empty() && !active.settling };
-            if ownership_quiet && own.is_none() && put_beside.is_empty() && later_slots.is_none() && batch.placed.is_empty() && async_preludes.is_none() && !crate::heap_twin::active(){
+            if ownership_quiet && own.is_none() && put_beside.is_empty() && later_slots.is_none() && batch.placed.is_empty() && async_preludes.is_none() && !crate::heap_twin::active() && !crate::heapfeed::active(){
                 drop(heaps_synced.take());
                 crate::descriptor::make_waiting();
             }
@@ -12592,7 +12594,7 @@ impl Host {
                 let indexed=picked.written.iter().chain(picked.looked.iter()).any(|(_,a,n)|*a<end&&a.saturating_add(*n)>at);
                 if !overlap && !indexed && !conflicts.contains(&at) && (!crate::gpu_owned::any_in_range(at,end) || crate::gpu_owned::all_owned_by(shadow.id(),at,end))
                     && ownership_quiet && own.is_none() && put_beside.is_empty() && later_slots.is_none()
-                    && batch.placed.is_empty() && async_preludes.is_none() && !crate::heap_twin::active()
+                    && batch.placed.is_empty() && async_preludes.is_none() && !crate::heap_twin::active() && !crate::heapfeed::active()
                     && crate::gpu_owned::admit_pending(&shadow,at,&pending_owned){
                     batch.gpu_owned.push((shadow,at));
                 }else if batch.note_gpu_write(&shadow,at,crate::gpu_owned::BLOCK){
@@ -12763,6 +12765,7 @@ impl Host {
             split2::add(split2::stat::SUBMISSIONS, 1);
             split2::add(split2::stat::PREP_US, started.elapsed().saturating_sub(settled).as_micros() as u64);
         }
+        let heap_feed=crate::heapfeed::cut();
         if publish {
             split2::add(split2::stat::PUBLISHED, 1);
             // `DARNER_SPLIT_CHECK=1`: the fills made on the CPU, as published,
@@ -12811,6 +12814,7 @@ impl Host {
                 slots: later_slots,
                 fills,
                 twin_needed: crate::heap_twin::needed(runs),
+                heap_feed,
             };
             let sent = Sent {
                 number: this_submission,
@@ -12837,6 +12841,7 @@ impl Host {
         if !heaps_already_ready {crate::descriptor::make_waiting();}
         // What the CPU wrote in the twinned graphics heap, up before the
         // lists run (`crate::heap_twin`, `DARNER_HEAP_TWIN`; nothing without).
+        crate::heapfeed::send(self,heap_feed);
         crate::heap_twin::sync(crate::heap_twin::needed(runs));
         // The slots its steps on the card fill, if they were left for the
         // sender and the submission was kept here after all ([`split2`]):

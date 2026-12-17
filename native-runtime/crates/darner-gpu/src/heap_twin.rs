@@ -608,7 +608,7 @@ pub(crate) fn log(frames: f64) {
 
 /// A buffer over `size` bytes of `heap` from `offset`, which shaders may
 /// read and write.
-fn place_plain(device: &ID3D12Device, heap: &ID3D12Heap, offset: u64, size: u64) -> windows::core::Result<ID3D12Resource> {
+pub(crate) fn place_plain(device: &ID3D12Device, heap: &ID3D12Heap, offset: u64, size: u64) -> windows::core::Result<ID3D12Resource> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
