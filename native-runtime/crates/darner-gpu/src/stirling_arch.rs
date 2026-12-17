@@ -37,23 +37,35 @@ impl<T> DeadlineQueue<T> {
 /// equality is required; a miss or collision always consults the real set.
 /// Reset is serialized with recording and clears all entries.
 pub(crate) struct RecentTextureUses {
-    slots: [std::sync::atomic::AtomicUsize; 8],
+    // Full identities, not hashes. Two ways retain adjacent hot textures
+    // without taking the authoritative deferred-state mutex on collisions.
+    slots: [[std::sync::atomic::AtomicUsize; 2]; 64],
 }
 impl Default for RecentTextureUses {
-    fn default() -> Self { Self { slots: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)) } }
+    fn default() -> Self {
+        Self { slots: std::array::from_fn(|_| std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0))) }
+    }
 }
 impl RecentTextureUses {
     fn slot(key: usize) -> usize {
-        ((key as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 61) as usize
+        ((key as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize
     }
     pub(crate) fn contains(&self, key: usize) -> bool {
-        key != 0 && self.slots[Self::slot(key)].load(Ordering::Acquire) == key
+        key != 0 && self.slots[Self::slot(key)].iter().any(|way| way.load(Ordering::Acquire) == key)
     }
     pub(crate) fn remember(&self, key: usize) {
-        if key != 0 { self.slots[Self::slot(key)].store(key, Ordering::Release); }
+        if key == 0 { return; }
+        let ways = &self.slots[Self::slot(key)];
+        if ways.iter().any(|way| way.load(Ordering::Acquire) == key) { return; }
+        // The caller already established authoritative membership. Racing
+        // positive insertions can lose a cache entry, never invent one.
+        let old = ways[0].swap(key, Ordering::AcqRel);
+        if old != 0 && old != key { ways[1].store(old, Ordering::Release); }
     }
     pub(crate) fn clear(&self) {
-        for slot in &self.slots { slot.store(0, Ordering::Release); }
+        for set in &self.slots {
+            for way in set { way.store(0, Ordering::Release); }
+        }
     }
 }
 #[cfg(test)]
@@ -62,16 +74,23 @@ fn texture_use_cache_is_positive_only_and_recording_scoped() {
     let cache = RecentTextureUses::default();
     assert!(!cache.contains(0));
     let a = 0x1000;
-    let b = (a+1..a+100).find(|&k| RecentTextureUses::slot(k) == RecentTextureUses::slot(a)).unwrap();
+    let collisions: Vec<_> = (a+1..a+10000).filter(|&k| RecentTextureUses::slot(k) == RecentTextureUses::slot(a)).take(2).collect();
+    let (b, c) = (collisions[0], collisions[1]);
     assert!(!cache.contains(a));
     cache.remember(a);
     assert!(cache.contains(a));
     assert!(!cache.contains(b));
     cache.remember(b);
+    assert!(cache.contains(a));
+    assert!(cache.contains(b));
+    assert!(!cache.contains(c));
+    cache.remember(c);
     assert!(!cache.contains(a));
     assert!(cache.contains(b));
+    assert!(cache.contains(c));
     cache.clear();
     assert!(!cache.contains(b));
+    assert!(!cache.contains(c));
 }
 /// A byte reservation remains live until its owner has retired. Overflow
 /// returns None, never waits for the GPU or competes for another allocation.

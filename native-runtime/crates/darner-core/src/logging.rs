@@ -19,7 +19,7 @@
 //! never waited for. `DARNER_LOG_SYNC=1`: written where they are logged,
 //! as before.
 
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use tracing_subscriber::EnvFilter;
@@ -128,7 +128,8 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Queued {
 /// The writing thread: lines in the order they were handed over, to the
 /// console and the file; a note of lines dropped, when there were some.
 fn write_lines(lines: Receiver<(To, Vec<u8>)>, file: Option<std::fs::File>) {
-    write_lines_to(lines, std::io::stderr(), file, &COUNTERS);
+    // Buffer only on the background writer, never on a title thread.
+    write_lines_to(lines, BufWriter::with_capacity(64 * 1024, std::io::stderr()), file.map(|f| BufWriter::with_capacity(64 * 1024, f)), &COUNTERS);
 }
 
 fn write_lines_to(
@@ -137,26 +138,31 @@ fn write_lines_to(
     mut file: Option<impl Write>,
     counters: &Counters,
 ) {
-    while let Ok((to, bytes)) = lines.recv() {
-        match to {
-            To::Console => {
-                let _ = console.write_all(&bytes);
-            }
-            To::File => {
-                if let Some(file) = file.as_mut() {
-                    let _ = file.write_all(&bytes);
+    const BATCH: usize = 64;
+    while let Ok(first) = lines.recv() {
+        let mut next = Some(first);
+        let mut count = 0u64;
+        while let Some((to, bytes)) = next.take() {
+            match to {
+                To::Console => { let _ = console.write_all(&bytes); }
+                To::File => {
+                    if let Some(file) = file.as_mut() { let _ = file.write_all(&bytes); }
                 }
             }
-        }
-        counters.written.fetch_add(1, Ordering::Release);
-        let dropped = counters.dropped.swap(0, Ordering::Relaxed);
-        if dropped > 0 {
-            let note = format!("[log] {dropped} lines dropped: the writing thread fell behind\n");
-            let _ = console.write_all(note.as_bytes());
-            if let Some(file) = file.as_mut() {
-                let _ = file.write_all(note.as_bytes());
+            count += 1;
+            let dropped = counters.dropped.swap(0, Ordering::Relaxed);
+            if dropped > 0 {
+                let note = format!("[log] {dropped} lines dropped: the writing thread fell behind\n");
+                let _ = console.write_all(note.as_bytes());
+                if let Some(file) = file.as_mut() { let _ = file.write_all(note.as_bytes()); }
             }
+            if count < BATCH as u64 { next = lines.try_recv().ok(); }
         }
+        // Publish completion only after the batch is flushed, including when
+        // the receiver becomes disconnected. Crash flush retains its timeout.
+        let _ = console.flush();
+        if let Some(file) = file.as_mut() { let _ = file.flush(); }
+        counters.written.fetch_add(count, Ordering::Release);
     }
 }
 

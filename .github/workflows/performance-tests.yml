@@ -95,6 +95,9 @@ jobs:
       - name: Verify standing table scratch reuse
         working-directory: native-runtime
         run: cargo +stable test --release --locked --target x86_64-pc-windows-msvc -p darner-gpu --lib standing_table_identity_retains_exact_epoch_and_record_checks -- --nocapture
+      - name: Verify bounded asynchronous log draining
+        working-directory: native-runtime
+        run: cargo +stable test --release --locked --target x86_64-pc-windows-msvc -p darner-core --lib logging::tests -- --nocapture
       - name: Verify native compute handoff
         working-directory: native-runtime
         run: cargo +stable test --release --locked --target x86_64-pc-windows-msvc -p darner-gpu --lib native_compute_lane_completes_gpu_ordered_handoffs -- --nocapture
