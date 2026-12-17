@@ -9809,12 +9809,11 @@ impl Shadow {
         }
         use crate::stirling_renderer::certificates::{self, Certificate};
         let mapping = crate::watch::changes();
-        // The normal journal is the authority until the cross-submission
-        // certificate path passes matched visual tests. In particular do not
-        // drain the heap hook journal thousands of times per frame merely
-        // to test eligibility for a certificate that is not in use.
+        // A certificate is usable only under current guard or explicit
+        // producer ownership authority. The normal journal is the fallback
+        // for uncertain ranges, mapping changes, pending writes and misses.
         static CERTIFICATES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let enabled = *CERTIFICATES.get_or_init(||std::env::var_os("STIRLING_RANGE_CERTIFICATES").is_some_and(|v|v=="1"));
+        let enabled = *CERTIFICATES.get_or_init(||std::env::var_os("STIRLING_RANGE_CERTIFICATES").is_none_or(|v|v!="0"));
         let visible = enabled && !self.has_pending.load(Ordering::Acquire) &&
             Certificate::eligible(from, to) && crate::watch::certificate_visible(from, to);
         let proof = if visible { self.clean_certificate.get(start,end,from,to) } else { None };

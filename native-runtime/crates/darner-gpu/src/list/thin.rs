@@ -833,11 +833,11 @@ fn coalesce() -> bool {
     *ON.get_or_init(|| std::env::var_os("DARNER_THIN_COALESCE").is_some_and(|v| v == "1"))
 }
 
-/// Experimental overwrite folding is separate from the original repeat
-/// removal. Keep it disabled unless both switches explicitly request it.
+/// Fold overwritten pure root state within a contiguous packet by default.
+/// STIRLING_ROOT_PACKETS=0 preserves the previous stream for comparison.
 fn root_packets()->bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("STIRLING_ROOT_PACKETS").is_some_and(|v|v=="1"))
+    *ON.get_or_init(|| std::env::var_os("STIRLING_ROOT_PACKETS").is_none_or(|v|v!="0"))
 }
 
 /// Diagnostic comparison on the same executable. No shader ABI changes.
