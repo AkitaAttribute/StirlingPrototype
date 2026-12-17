@@ -19800,6 +19800,10 @@ impl Meter {
         crate::resource::slot_evict_line();
         crate::cardmeter::line(frames);
         crate::causal_log::line(frames);
+        let [table_hits,table_misses]=crate::stirling_changes::table_proof_stats();
+        tracing::info!(target:"stirling::descriptor_certificates",hits_per_frame=table_hits as f64/frames,
+            full_reads_per_frame=table_misses as f64/frames,"guarded recording descriptor identity proof");
+
         two_queues::line(frames);
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
