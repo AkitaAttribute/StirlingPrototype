@@ -19799,6 +19799,7 @@ impl Meter {
         crate::streamline::line(frames);
         crate::resource::slot_evict_line();
         crate::cardmeter::line(frames);
+        crate::causal_log::line(frames);
         two_queues::line(frames);
         #[cfg(feature = "diagnostics")]
         spans::line(frames);

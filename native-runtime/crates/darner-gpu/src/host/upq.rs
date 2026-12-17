@@ -4,6 +4,7 @@
 //! copy fence orders the handoff. Slots return only after the drawing fence.
 use super::*;
 use std::sync::atomic::AtomicU64;
+use crate::causal_log::{self as diag,C};
 
 /// The switch is a size gate, in MiB. Unset or `0` keeps every upload on the
 /// original path; `1` sends every non-empty upload through the copy queue (the
@@ -71,6 +72,8 @@ pub(crate) struct Slot {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     bounce: Option<(ID3D12Resource, u64)>,
+    timing:Option<diag::GpuTimes>,
+    producer:bool,
 }
 
 impl Slot {
@@ -132,21 +135,27 @@ pub(crate) unsafe fn send(
     source: &ID3D12Resource,
     total: u64,
 ) -> Option<Slot> {
-    unsafe{send_many(host,drawing,&[(source,total,0)],total)}
+    unsafe{send_inner(host,drawing,&[(source,total,0)],total,false)}
 }
 /// Multiple immutable source pages share a single COPY list and fence.
 /// Destinations are non-overlapping extents in a private bounce allocation.
 pub(crate) unsafe fn send_many(
     host:&Host,drawing:&ID3D12CommandQueue,sources:&[(&ID3D12Resource,u64,u64)],total:u64,
 )->Option<Slot>{
+    unsafe{send_inner(host,drawing,sources,total,true)}
+}
+unsafe fn send_inner(host:&Host,drawing:&ID3D12CommandQueue,sources:&[(&ID3D12Resource,u64,u64)],total:u64,producer:bool)->Option<Slot>{
     if total==0||total>512<<20||sources.is_empty()||sources.iter().any(|&(_,len,at)|len==0||at.checked_add(len).is_none_or(|end|end>total)){
         return None;
     }
+    let phase=diag::now();
     let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    diag::elapsed(C::CopyLockNs,phase);
     let q = guard.get_or_insert_with(|| make_queue(&host.device)).as_mut()?;
     // SAFETY: free slots have completed their drawing fence; caller retains sources.
     let made = unsafe {
         (|| -> windows::core::Result<Slot> {
+            let phase=diag::now();
             let chosen = crate::stirling_perf::choose_upload_slot(q.free.iter().map(|s| s.bounce.as_ref().map_or(0, |b| b.1)),total);
             let mut slot = match chosen.map(|i| q.free.swap_remove(i)) {
                 Some(slot) => slot,
@@ -159,9 +168,12 @@ pub(crate) unsafe fn send_many(
                         allocator,
                         list,
                         bounce: None,
+                        timing:diag::GpuTimes::new(&host.device,&q.queue,true),
+                        producer,
                     }
                 }
             };
+            slot.producer=producer;
             if slot.bounce.as_ref().is_none_or(|b| b.1 < total) {
                 slot.bounce = None;
                 let size = bounce_size(total);
@@ -176,23 +188,39 @@ pub(crate) unsafe fn send_many(
             } else {
                 REUSED.fetch_add(1,Ordering::Relaxed);
             }
+            diag::elapsed(C::CopyAllocNs,phase);
+            let phase=diag::now();
             let bounce = slot.bounce().unwrap();
             slot.allocator.Reset()?;
             slot.list.Reset(&slot.allocator, None)?;
+            if let Some(m)=slot.timing.as_ref(){m.mark(&slot.list,0);}
             { let _m = crate::marks::copy(&*slot.list, "ours: upload queue"); for &(source,len,at) in sources{slot.list.CopyBufferRegion(bounce,at,source,0,len);} }
+            if let Some(m)=slot.timing.as_mut(){m.mark(&slot.list,1);m.resolve(&slot.list);}
             slot.list.Close()?;
             let list = slot.list.cast()?;
+            diag::elapsed(C::CopyRecordNs,phase);
+            let phase=diag::now();
             q.queue.ExecuteCommandLists(&[Some(list)]);
             q.sent += 1;
             // After Execute, failure must never return a live slot to the pool.
             if let Err(e) = q.queue.Signal(&q.fence, q.sent) {
                 fail(format_args!("upload copy queue signal failed ({e})"));
             }
-            if let Err(e) = drawing.Wait(&q.fence, q.sent) {
+            diag::elapsed(C::CopyExecuteNs,phase);
+            let bytes=sources.iter().map(|&(_,n,_)|n).sum();
+            diag::add(C::CopyCommands,sources.len() as u64);diag::add(C::CopyBytes,bytes);
+            if producer{diag::add(C::ProducerCopyCommands,sources.len()as u64);diag::add(C::ProducerCopyBytes,bytes);}
+            if diag::on(){let completed=q.fence.GetCompletedValue();if completed<q.sent{diag::add(C::CopyPendingAtWait,1);diag::max(C::CopyQueueDepthMax,q.sent-completed);}}
+            let phase=diag::now();
+            let wait=drawing.Wait(&q.fence,q.sent);
+            diag::elapsed(C::CopyWaitApiNs,phase);
+            if let Err(e) = wait {
                 tracing::warn!(error = %e, "upload queue GPU wait failed; waiting on CPU");
+                let phase=diag::now();
                 if let Err(e) = q.fence.SetEventOnCompletion(q.sent, HANDLE::default()) {
                     fail(format_args!("upload copy queue CPU wait failed ({e})"));
                 }
+                diag::elapsed(C::CopyCpuFallbackNs,phase);
             }
             STATS[0].fetch_add(1, Ordering::Relaxed);
             STATS[1].fetch_add(total, Ordering::Relaxed);
@@ -209,7 +237,8 @@ pub(crate) unsafe fn send_many(
 }
 
 /// Called only after the plan's DIRECT fence, which follows the COPY fence.
-pub(crate) fn give_back(slot: Slot) {
+pub(crate) fn give_back(mut slot: Slot) {
+    if let Some(m)=slot.timing.as_mut(){if let Some(ns)=m.retire(){if slot.producer{diag::add(C::ProducerCopySamples,1);diag::add(C::ProducerCopyGpuNs,ns);}}}
     if slot.bounce.as_ref().is_some_and(|b| b.1 > RETAINED_BYTES) {
         return; // Never pooled; release without holding the shared queue lock.
     }

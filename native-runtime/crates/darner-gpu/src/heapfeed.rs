@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool,AtomicU32,AtomicU64,Ordering};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 use crate::shadow::Shadow;
+use crate::causal_log::{self as diag,C};
 use crate::heapfeed_pending::{Pending,outside,scatterable};
 #[cfg(test)] use crate::heapfeed_pending::Batch as PackedBatch;
 static LAYOUT:OnceLock<(usize,usize,u32)>=OnceLock::new();
@@ -69,11 +70,12 @@ impl SnapshotPage {
         {
             let mut free=PAGES.lock().unwrap_or_else(|e|e.into_inner());
             if let Some(i)=free.iter().enumerate().filter(|(_,p)|p.capacity>=n).min_by_key(|(_,p)|p.capacity).map(|(i,_)|i){
-                let mut p=free.swap_remove(i);p.used=0;return Some(p);
+                let mut p=free.swap_remove(i);p.used=0;diag::add(C::PagesReuse,1);return Some(p);
             }
         }
         let cap=n.max(64<<10).checked_next_power_of_two()?;
-        PAGE_BYTES.fetch_update(Ordering::AcqRel,Ordering::Relaxed,|v|v.checked_add(cap as u64).filter(|&n|n<=PAGE_BUDGET)).ok()?;
+        if PAGE_BYTES.fetch_update(Ordering::AcqRel,Ordering::Relaxed,|v|v.checked_add(cap as u64).filter(|&n|n<=PAGE_BUDGET)).is_err(){diag::add(C::PagesRefused,1);return None;}
+        let phase=diag::now();
         let made=(||{
             let host=crate::host::host_made()?;
             static BAR:OnceLock<bool>=OnceLock::new();
@@ -84,7 +86,8 @@ impl SnapshotPage {
             let (resource,ptr,wb)=direct.map(|(r,p)|(r,p,false)).or_else(||host.upload_buffer_maybe_wb(cap as u64,true))?;
             Some(Self{resource,ptr:ptr as usize,capacity:cap,used:0,bar,write_combined:!wb})
         })();
-        if made.is_none(){PAGE_BYTES.fetch_sub(cap as u64,Ordering::Relaxed);}
+        diag::elapsed(C::PageAllocateNs,phase);
+        if made.is_none(){PAGE_BYTES.fetch_sub(cap as u64,Ordering::Relaxed);diag::add(C::PagesRefused,1);}else{diag::add(C::PagesNew,1);diag::add(C::PagesBytes,cap as u64);}
         made
     }
     fn put(mut self){
@@ -206,6 +209,7 @@ fn make()->Option<Arc<Shadow>>{
 }
 fn snapshot_piece(p:&mut LivePending,start:usize,a:usize,b:usize){
     let n=b-a;
+    let sample=diag::sampled(true);if sample.is_some(){diag::add(C::ProducerSamples,1);}
     let empty=p.pending.is_empty();
     let source;
     if let Some((index,dst,write_combined))=p.reserve_mapped(n){
@@ -221,7 +225,10 @@ fn snapshot_piece(p:&mut LivePending,start:usize,a:usize,b:usize){
         }
         // WC/BAR stores must leave the producing core before the journal
         // publishes them. A fence only on the sender's core cannot do this.
+        diag::elapsed(C::ProducerCopyNs,sample);
+        let t=sample.map(|_|std::time::Instant::now());
         if write_combined{std::sync::atomic::fence(Ordering::SeqCst);}
+        diag::elapsed(C::ProducerFenceNs,t);
         MAPPED_BYTES.fetch_add(n as u64,Ordering::Relaxed);
     }else{
         source=p.pending.bytes.len();
@@ -237,22 +244,30 @@ fn snapshot_piece(p:&mut LivePending,start:usize,a:usize,b:usize){
             }
         }
         FALLBACK_BYTES.fetch_add(n as u64,Ordering::Relaxed);
+        diag::elapsed(C::ProducerCopyNs,sample);
     }
+    let t=sample.map(|_|std::time::Instant::now());
     p.pending.replace_external(a-start,b-start,source);
     if empty{feed().dirty.fetch_or(1u32<<shard(a-start),Ordering::Relaxed);}
     EVENTS.fetch_add(1,Ordering::Relaxed);BYTES.fetch_add(n as u64,Ordering::Relaxed);
     p.compact_cpu();
+    diag::elapsed(C::ProducerJournalNs,t);
 }
-fn snapshot(at:usize,len:usize) {
+fn snapshot(at:usize,len:usize,kind:usize) {
     if !on(){return;}
     let Some((at,len))=RANGE.get().and_then(|&bounds|clip(at,len,bounds))else{return;};
     let start=RANGE.get().unwrap().0;
     let f=feed();
     let rel=at-start;
+    diag::event(kind,len);
+    let sampled=diag::sampled(false);if sampled.is_some(){diag::add(C::ProducerGateSamples,1);}
     if rel/STRIPE==(rel+len-1)/STRIPE {
         let ranges=f.ranges.read().unwrap_or_else(|e|e.into_inner());
+        diag::elapsed(C::ProducerGateNs,sampled);
         if !active(){return;}
+        let t=sampled.map(|_|std::time::Instant::now());
         let mut p=shard_lock(f,rel);
+        diag::elapsed(C::ProducerShardNs,t);if t.is_some(){diag::add(C::ProducerShardSamples,1);}
         if ranges.iter().all(|&(a,b)|b<=at||a>=at+len) {
             snapshot_piece(&mut p,start,at,at+len);
         }else{
@@ -262,6 +277,7 @@ fn snapshot(at:usize,len:usize) {
         // Cross-stripe events are indivisible at the submission frontier
         // and relative to overlapping producers.
         let ranges=f.ranges.write().unwrap_or_else(|e|e.into_inner());
+        diag::elapsed(C::ProducerGateNs,sampled);
         if !active(){return;}
         for (mut a,b) in outside(at,at+len,&ranges){
             while a<b {
@@ -272,8 +288,8 @@ fn snapshot(at:usize,len:usize) {
         }
     }
 }
-pub fn written(at:usize,len:usize,_event:Event){snapshot(at,len);}
-pub(crate) fn layer_wrote(at:usize,len:usize){if active(){snapshot(at,len);}}
+pub fn written(at:usize,len:usize,event:Event){snapshot(at,len,event as usize);}
+pub(crate) fn layer_wrote(at:usize,len:usize){if active(){snapshot(at,len,8);}}
 pub fn cards_own(ranges:&[(usize,usize)]){
     if !on(){return;}
     let mut state=feed().ranges.write().unwrap_or_else(|e|e.into_inner());
@@ -300,15 +316,17 @@ pub(crate) fn cut()->Batch{
     if !active(){return Batch::default();}
     let began=std::time::Instant::now();
     let f=feed();
+    let gate_time=diag::now();
     let _gate=f.ranges.write().unwrap_or_else(|e|e.into_inner());
+    diag::elapsed(C::CutGateNs,gate_time);
     let dirty=f.dirty.swap(0,Ordering::Relaxed);
-    if dirty==0{return Batch::default();}
+    if dirty==0{diag::add(C::CutEmpty,1);return Batch::default();}
     let shards=f.shards.iter().enumerate().filter(|(i,_)|dirty&(1u32<<i)!=0).map(|(_,p)|std::mem::take(&mut *p.lock().unwrap_or_else(|e|e.into_inner()))).collect();
     CUTS.fetch_add(1,Ordering::Relaxed);
     SNAPSHOT_US.fetch_add(began.elapsed().as_micros() as u64,Ordering::Relaxed);
     Batch{shards}
 }
-struct Upload{resource:ID3D12Resource,mapped:usize,capacity:usize,allocator:ID3D12CommandAllocator,list:ID3D12GraphicsCommandList,bar:bool,bounce:Option<crate::host::upq::Slot>,pages:Vec<SnapshotPage>}
+struct Upload{resource:ID3D12Resource,mapped:usize,capacity:usize,allocator:ID3D12CommandAllocator,list:ID3D12GraphicsCommandList,bar:bool,bounce:Option<crate::host::upq::Slot>,pages:Vec<SnapshotPage>,timing:Option<diag::GpuTimes>}
 // SAFETY: COM objects are free-threaded; CPU mapping and allocator/list are
 // exclusively used by the sender and never reused before their fence.
 unsafe impl Send for Upload{}
@@ -329,7 +347,7 @@ impl Upload{
         let allocator:ID3D12CommandAllocator=unsafe{host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)}.ok()?;
         let list:ID3D12GraphicsCommandList=unsafe{host.device.CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,&allocator,None)}.ok()?;
         unsafe{list.Close()}.ok()?;
-        Some(Self{resource,mapped:mapped as usize,capacity,allocator,list,bar,bounce:None,pages:Vec::new()})
+        Some(Self{resource,mapped:mapped as usize,capacity,allocator,list,bar,bounce:None,pages:Vec::new(),timing:diag::GpuTimes::new(&host.device,host.queue(),false)})
     }
 }
 /// Runs ahead of the consuming lists on their ordered direct queue. The
@@ -342,25 +360,33 @@ pub(crate) fn send(host:&crate::host::Host,batch:Batch){
         let fence:ID3D12Fence=unsafe{host.device.CreateFence(0,D3D12_FENCE_FLAG_NONE)}.unwrap_or_else(|e|crate::host::fail(format_args!("heap feed fence: {e}")));
         Mutex::new(Transfers{fence,next:0,flights:Vec::new(),free:Vec::new()})
     });
+    let phase=diag::now();
     let mut t=lock.lock().unwrap_or_else(|e|e.into_inner());
+    diag::elapsed(C::SenderLockNs,phase);
     let mut completed=unsafe{t.fence.GetCompletedValue()};
     // Bound staging pressure even if the host gets far ahead of the card.
     while t.flights.iter().filter(|(v,_)|*v>completed).count()>=16 || t.flights.iter().filter(|(v,_)|*v>completed).map(|(_,u)|u.capacity+u.pages.iter().map(|p|p.capacity).sum::<usize>()).sum::<usize>()>256<<20 {
         let Some(oldest)=t.flights.iter().map(|(v,_)|*v).filter(|v|*v>completed).min() else{break;};
         // A null event is a synchronous fence wait (only under backpressure).
+        let phase=diag::now();diag::add(C::SenderBackpressureCount,1);
         unsafe{t.fence.SetEventOnCompletion(oldest,Default::default())}.unwrap_or_else(|e|crate::host::fail(format_args!("heap feed staging wait: {e}")));
+        diag::elapsed(C::SenderBackpressureNs,phase);
         completed=unsafe{t.fence.GetCompletedValue()};
         if completed==u64::MAX||completed<oldest{crate::host::fail(format_args!("heap feed staging fence did not complete"));}
     }
     if completed==u64::MAX{crate::host::fail(format_args!("heap feed fence device removed"));}
+    let phase=diag::now();
     let mut i=0;while i<t.flights.len(){
         if t.flights[i].0<=completed {
             let (_,mut upload)=t.flights.swap_remove(i);
+            if let Some(m)=upload.timing.as_mut(){let _=m.retire();}
             if let Some(slot)=upload.bounce.take(){crate::host::upq::give_back(slot);}
             for page in upload.pages.drain(..){page.put();}
             if t.free.len()<4&&upload.capacity<=64<<20{t.free.push(upload);}
         }else{i+=1;}
     }
+    diag::elapsed(C::SenderRetireNs,phase);
+    let phase=diag::now();
     let n=batch.len();
     static SCATTER_ON:OnceLock<bool>=OnceLock::new();
     let pass=if batch.spans()>=16 && *SCATTER_ON.get_or_init(||std::env::var_os("STIRLING_HEAP_SCATTER").is_none_or(|v|v!="0")){
@@ -370,6 +396,8 @@ pub(crate) fn send(host:&crate::host::Host,batch:Batch){
     let capacity=batch.cpu_len().checked_add(header).and_then(|v|v.checked_add(batch.spans().checked_mul(3)?)).expect("heap staging capacity");
     let mut upload=t.free.iter().enumerate().filter(|(_,u)|u.capacity>=capacity).min_by_key(|(_,u)|u.capacity).map(|(i,_)|i)
         .map(|i|t.free.swap_remove(i)).or_else(||Upload::new(host,capacity)).unwrap_or_else(||crate::host::fail(format_args!("heap feed staging allocation {capacity} bytes")));
+    diag::elapsed(C::SenderAllocNs,phase);
+    let phase=diag::now();
     let (plans,pages,used)=pack_live(batch,header,upload.mapped,pass.is_some());
     upload.pages=pages;
     let mut header_at=0;
@@ -388,6 +416,8 @@ pub(crate) fn send(host:&crate::host::Host,batch:Batch){
     let mut offsets=vec![0u64;plans.len()];
     let mut total=(used as u64).next_multiple_of(256);
     for (i,p) in upload.pages.iter().enumerate(){offsets[i+1]=total;total=total.saturating_add((p.used as u64).next_multiple_of(256));}
+    diag::elapsed(C::SenderPackNs,phase);
+    let phase=diag::now();
     let mut joined=None;
     let all_bar=upload.bar&&upload.pages.iter().all(|p|p.bar);
     if all_bar{BAR_BATCHES.fetch_add(1,Ordering::Relaxed);}
@@ -412,6 +442,8 @@ pub(crate) fn send(host:&crate::host::Host,batch:Batch){
             for p in &plans{p.headers_at(upload.mapped,at);at+=p.scatter.len()*16;}
         }
     }
+    diag::elapsed(C::SenderCopyHandoffNs,phase);
+    let phase=diag::now();
     // SAFETY: staging is exclusive; destinations are disjoint. Buffers
     // promote from COMMON for copy and decay at the ExecuteCommandLists cut.
     unsafe{
@@ -424,7 +456,8 @@ pub(crate) fn send(host:&crate::host::Host,batch:Batch){
             groups.push((header_source,0u64,&plans[0]));
             for (i,page) in upload.pages.iter().enumerate(){groups.push((&page.resource,0,&plans[i+1]));}
         }
-        let dispatches=record_many(&upload.list,&shadow.buffer,header_source,&groups,pass);
+        if let Some(m)=upload.timing.as_ref(){m.mark(&upload.list,0);}
+        let dispatches=record_many(&upload.list,&shadow.buffer,header_source,&groups,pass,upload.timing.as_ref());
         DISPATCHES.fetch_add(dispatches,Ordering::Relaxed);
         NATIVE_COPIES.fetch_add(native as u64,Ordering::Relaxed);
         SCATTER_RANGES.fetch_add(scatter as u64,Ordering::Relaxed);
@@ -438,15 +471,20 @@ pub(crate) fn send(host:&crate::host::Host,batch:Batch){
             })}
         };
         crate::barstat::rb(&upload.list,&[alias]);
+        diag::add(C::FedAliasBarriers,1);
+        if let Some(m)=upload.timing.as_mut(){m.mark(&upload.list,3);m.resolve(&upload.list);}
         upload.list.Close().unwrap_or_else(|e|crate::host::fail(format_args!("heap feed close: {e}")));
         let list:ID3D12CommandList=upload.list.cast().unwrap_or_else(|e|crate::host::fail(format_args!("heap feed list: {e}")));
         std::sync::atomic::fence(Ordering::SeqCst);
+        diag::elapsed(C::SenderRecordNs,phase);
+        let phase=diag::now();
         crate::host::before_send(host.queue());
         host.queue().ExecuteCommandLists(&[Some(list)]);
         t.next+=1;
         let value=t.next;
         host.queue().Signal(&t.fence,value).unwrap_or_else(|e|crate::host::fail(format_args!("heap feed signal: {e}")));
         t.flights.push((value,upload));
+        diag::elapsed(C::SenderExecuteNs,phase);
     }
     COPIES.fetch_add(ranges as u64,Ordering::Relaxed);SENT.fetch_add(n as u64,Ordering::Relaxed);
     SEND_US.fetch_add(began.elapsed().as_micros() as u64,Ordering::Relaxed);
@@ -553,7 +591,7 @@ fn pack_live(batch:Batch,header:usize,mapped:usize,scatter:bool)->(Vec<UploadPla
 /// Called once for the immutable upload frontier, with a fresh direct list.
 /// Exact native copies and scatter writes target disjoint byte ranges.
 /// The state transition orders them and returns the backing to COMMON.
-unsafe fn record_many(list:&ID3D12GraphicsCommandList,dest:&ID3D12Resource,headers:&ID3D12Resource,groups:&[(&ID3D12Resource,u64,&UploadPlan)],pass:Option<&ScatterPass>)->u64 {
+unsafe fn record_many(list:&ID3D12GraphicsCommandList,dest:&ID3D12Resource,headers:&ID3D12Resource,groups:&[(&ID3D12Resource,u64,&UploadPlan)],pass:Option<&ScatterPass>,timing:Option<&diag::GpuTimes>)->u64 {
     unsafe{
         let mut has_native=false;let mut has_scatter=false;
         for &(source,base,plan) in groups{
@@ -562,7 +600,8 @@ unsafe fn record_many(list:&ID3D12GraphicsCommandList,dest:&ID3D12Resource,heade
                 has_native=true;list.CopyBufferRegion(dest,dst as u64,source,base+src as u64,n as u64);
             }
         }
-        if !has_scatter{return 0;}
+        if let Some(m)=timing{m.mark(list,1);}
+        if !has_scatter{if let Some(m)=timing{m.mark(list,2);}return 0;}
         let pass=pass.expect("scatter plan has a pipeline");
         let before=if has_native{D3D12_RESOURCE_STATE_COPY_DEST}else{D3D12_RESOURCE_STATE_COMMON};
         crate::barstat::rb(list,&[crate::host::transition(dest,before,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
@@ -583,12 +622,13 @@ unsafe fn record_many(list:&ID3D12GraphicsCommandList,dest:&ID3D12Resource,heade
             header_at+=plan.scatter.len()*16;
         }
         crate::barstat::rb(list,&[crate::host::transition(dest,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON)]);
+        if let Some(m)=timing{m.mark(list,2);}
         dispatches
     }
 }
 #[cfg(test)]
 unsafe fn record_uploads(list:&ID3D12GraphicsCommandList,dest:&ID3D12Resource,source:&ID3D12Resource,plan:&UploadPlan,pass:Option<&ScatterPass>)->u64{
-    unsafe{record_many(list,dest,source,&[(source,0,plan)],pass)}
+    unsafe{record_many(list,dest,source,&[(source,0,plan)],pass,None)}
 }
 
 #[cfg(test)]
@@ -669,7 +709,7 @@ mod tests{
         let records:Vec<u8>=pa.scatter.iter().chain(&pb.scatter).flat_map(|r|r.iter().flat_map(|v|v.to_le_bytes())).collect();
         let header=make(&records);
         let pass=make_scatter(&device).expect("compile scatter");
-        rig.run(|list|unsafe{assert_eq!(record_many(list,&gpu,&header,&[(&a,0,&pa),(&b,0,&pb)],Some(&pass)),2);}).unwrap();
+        rig.run(|list|unsafe{assert_eq!(record_many(list,&gpu,&header,&[(&a,0,&pa),(&b,0,&pb)],Some(&pass),None),2);}).unwrap();
         let got=rig.fetch(&gpu,0,64).unwrap();
         let mut expected=[0x40;64];expected[..8].fill(1);expected[16..24].fill(2);expected[33..36].fill(1);
         assert_eq!(got,expected);

@@ -420,6 +420,7 @@ pub(super) fn forwarded(forwards: &[Forward], n: usize, i: usize) -> bool {
 /// # Safety
 /// An open list.
 unsafe fn wait_for_all(host: &Host, list: &HostList) {
+    crate::causal_log::add(crate::causal_log::C::GlobalCopyBarriers,1);
     let enhanced = enhanced_barriers(host);
     // SAFETY: the caller's.
     unsafe {
@@ -529,6 +530,13 @@ impl HostList {
     pub(crate) fn place_copy(&self, dst: usize, src: usize, len: usize) -> bool {
         let fed_to=crate::heapfeed::holding(dst as u64,len as u64);
         let fed_from=crate::heapfeed::holding(src as u64,len as u64);
+        use crate::causal_log::{self as diag,C};
+        match (fed_to.is_some(),fed_from.is_some()){
+            (true,true)=>{diag::add(C::FedInternalCopies,1);diag::add(C::FedInternalBytes,len as u64);}
+            (true,false)=>{diag::add(C::FedIncomingCopies,1);diag::add(C::FedIncomingBytes,len as u64);}
+            (false,true)=>{diag::add(C::FedOutgoingCopies,1);diag::add(C::FedOutgoingBytes,len as u64);}
+            _=>{}
+        }
         if !on() && fed_to.is_none() && fed_from.is_none() {return false;}
         let Some(host) = host() else {return false;};
         let Some(to) = fed_to.or_else(||crate::shadow::peek(dst as u64, len as u64).filter(|s| !s.in_place())) else {
@@ -537,6 +545,7 @@ impl HostList {
             // mirror, must land after this list's fence.
             if let Some(from)=fed_from {
                 if len==0{return true;}
+                diag::add(C::FedReadbacks,1);diag::add(C::FedReadbackBytes,len as u64);
                 let buffer=host.read_back(len as u64).unwrap_or_else(||fail(format_args!("fed buffer readback allocation {len}")));
                 // SAFETY: recorded at the original command position; both
                 // GPU ranges are live and the readback is retained by the list.
