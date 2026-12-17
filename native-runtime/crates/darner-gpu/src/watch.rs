@@ -2292,6 +2292,29 @@ pub(crate) fn ask_once_end() {
     }
 }
 
+/// A title-side producer announced a finished graphics heap write. Unlike
+/// wrote(), publication is independent of the lifetime of a submission asking.
+/// Retain guard and alias authority: the fed GPU heap is not yet installed.
+pub(crate) fn producer_wrote(at: usize, len: usize) {
+    let Some(end) = at.checked_add(len) else { return; };
+    if at == end { return; }
+    if epochs_on() { record_write_epoch(at, len); }
+    let aliases = elsewhere(at, len);
+    let mut j = journal_mut();
+    let now = next_asking();
+    if j.kept { j.ahead_asked = now; }
+    for page in at / PAGE..end.div_ceil(PAGE) {
+        let base = page * PAGE;
+        let a = (at.max(base) - base) / KERNEL_PAGE;
+        let b = (end.min(base + PAGE) - base).div_ceil(KERNEL_PAGE);
+        let parts = if b - a >= PARTS { WHOLE } else { (((1u32 << (b-a)) - 1) << a) as u16 };
+        j.note(page, parts, now);
+    }
+    for (_, others) in aliases {
+        for other in others { j.note(other / PAGE, WHOLE, now); }
+    }
+}
+
 /// We wrote title memory `[at, at + len)` while a submission's one asking
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.

@@ -924,6 +924,10 @@ pub fn run(
             }
         }
     }
+    #[cfg(windows)]
+    if execute && let Some(build) = build {
+        crate::heap_events::install(build.blake3, image.base(), image.info().size_of_image as usize);
+    }
     // The frame rate. DARNER_FRAME_INTERVAL_MS, or else
     // DARNER_FRAME_INTERVAL_US (the launcher's no-cap default of 1000):
     // our frame clock ticks at that interval (darner-gpu), and the title

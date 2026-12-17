@@ -15,6 +15,7 @@ darner-hle.workspace = true
 darner-shader = { workspace = true, features = ["host"] }
 darner-game.workspace = true
 darner-formats.workspace = true
+tracing.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 memchr.workspace = true

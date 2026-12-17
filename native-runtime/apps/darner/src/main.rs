@@ -20,6 +20,8 @@ mod preload_ui;
 mod replay;
 #[cfg(windows)]
 mod rig;
+#[cfg(windows)]
+mod heap_events;
 mod run;
 mod shader;
 mod translate;

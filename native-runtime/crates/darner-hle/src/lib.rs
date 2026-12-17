@@ -87,6 +87,8 @@ pub use darner_gpu::replay;
 pub use darner_gpu::pipeline::known as known_pipelines;
 #[cfg(windows)]
 pub use darner_gpu::heap_hooks;
+#[cfg(windows)]
+pub use darner_gpu::heapfeed;
 
 use darner_loader::{ImportResolver, Provenance, Resolution};
 use darner_pe::ImportSymbol;
