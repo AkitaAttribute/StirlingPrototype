@@ -67,14 +67,14 @@ fn bounce_size(total: u64) -> u64 {
     if total > RETAINED_BYTES { total } else { total.next_power_of_two().max(2 << 20) }
 }
 
-pub(super) struct Slot {
+pub(crate) struct Slot {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     bounce: Option<(ID3D12Resource, u64)>,
 }
 
 impl Slot {
-    pub(super) fn bounce(&self) -> Option<&ID3D12Resource> {
+    pub(crate) fn bounce(&self) -> Option<&ID3D12Resource> {
         self.bounce.as_ref().map(|b| &b.0)
     }
 }
@@ -126,7 +126,7 @@ fn make_queue(device: &ID3D12Device) -> Option<Queue> {
 /// # Safety
 /// The source's first `total` bytes are initialized and immutable until drawing finishes.
 /// The caller holds drawing submission order and retains the returned slot too.
-pub(super) unsafe fn send(
+pub(crate) unsafe fn send(
     host: &Host,
     drawing: &ID3D12CommandQueue,
     source: &ID3D12Resource,
@@ -202,7 +202,7 @@ pub(super) unsafe fn send(
 }
 
 /// Called only after the plan's DIRECT fence, which follows the COPY fence.
-pub(super) fn give_back(slot: Slot) {
+pub(crate) fn give_back(slot: Slot) {
     if slot.bounce.as_ref().is_some_and(|b| b.1 > RETAINED_BYTES) {
         return; // Never pooled; release without holding the shared queue lock.
     }

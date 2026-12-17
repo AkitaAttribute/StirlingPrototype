@@ -39,7 +39,7 @@
 //! `no_row_holds_bytes_the_tls_redirect_changes` holds the tables to it.
 
 /// Bytes of the cells the stubs read.
-pub const CELLS_LEN: usize = 56;
+pub const CELLS_LEN: usize = 64;
 
 /// Bytes between two blocks' marks.
 pub const LINE: usize = 64;
@@ -988,6 +988,7 @@ const SLOTS: u8 = 24;
 const BLOCKS: u8 = 32;
 const TOLD: u8 = 40;
 const ANY: u8 = 48;
+const BITS: u8 = 56;
 
 /// The hooked form of `store` into `asm`: its address `a`; inside the heap,
 /// the same store through our view, then the notes; outside, the store as it
@@ -1062,7 +1063,16 @@ fn hooked(
     asm.put(&rm(ADD_LOAD, d, c, BASE));
     asm.put(&store.to(d));
     // The notes, after the bytes: the slot of the first byte and of the last.
-    for last in [0, store.size - 1] {
+    for (which,last) in [0,store.size-1].into_iter().enumerate(){
+        if which==1&&last==0{continue;}
+        // The last byte needs a second note only when it crosses a slot.
+        let same=asm.label();
+        if which==1&&store.size<=32{
+            asm.put(&rr(MOV,a,d));
+            asm.put(&[0x83,0xe0|d,31]); // and d32,31
+            asm.put(&[0x83,0xf8|d,(33-store.size) as u8]); // cmp d32,33-size
+            asm.jcc(JB,same);
+        }
         asm.put(&rr(MOV, a, d));
         if last != 0 {
             asm.put(&[0x48, 0x83, 0xc0 | d, last as u8]); // add d, last
@@ -1070,14 +1080,16 @@ fn hooked(
         asm.put(&shift(SHR, d, 5));
         asm.put(&rm(ADD_LOAD, d, c, SLOTS));
         asm.put(&[0xc6, d, note as u8]); // mov byte [d], note
-        // Odd bytes of the existing block-mark cache line identify groups
-        // of 64 records. Publish after the slot, before the block summary.
+        // Publish the exact slot bit after its note. LOCK BTS uses a
+        // register bit index across the aligned u64 bitmap.
         asm.put(&rr(MOV,a,d));
         if last!=0{asm.put(&[0x48,0x83,0xc0|d,last as u8]);}
-        asm.put(&shift(SHR,d,11)); // byte offset / (64 records * 32 bytes)
-        asm.put(&shift(SHL,d,1));
-        asm.put(&rm(ADD_LOAD,d,c,BLOCKS));
-        asm.put(&[0xc6,0x40|d,1,1]); // mov byte [d+1], 1
+        asm.put(&shift(SHR,d,5));
+        asm.put(&[0x50|a]);
+        asm.put(&rm(MOV_LOAD,a,c,BITS));
+        asm.put(&[0xf0,0x48,0x0f,0xab,(d<<3)|a]);
+        asm.put(&[0x58|a]);
+        asm.here(same);
     }
     // Publish the block summary and the watch mark (full barrier). The
     // helper clobbers a only after the block's offsets have been calculated.
@@ -2357,6 +2369,7 @@ mod stub_tests {
         told: *mut u8,
         any: u8,
         _pad: [u8; 7],
+        bits:*mut u64,
     }
 
     const _: () = assert!(size_of::<Cells>() == CELLS_LEN);
@@ -2496,6 +2509,7 @@ mod stub_tests {
         title: usize,
         ours: usize,
         slots: Vec<u8>,
+        bits:Vec<u64>,
         blocks: Vec<u8>,
         told: Vec<u8>,
         deltas: Vec<u64>,
@@ -2557,6 +2571,7 @@ mod stub_tests {
                 title,
                 ours,
                 slots: vec![0; LEN / 32 + 1],
+                bits:vec![0;(LEN/32+1).div_ceil(64)],
                 blocks: vec![0; (LEN / 0x10000 + 1) * LINE],
                 told: vec![0; (LEN / 0x10000 + 1) * LINE],
                 // The even blocks known, the odd ones asked for.
@@ -2578,12 +2593,14 @@ mod stub_tests {
                     told: std::ptr::null_mut(),
                     any: 0,
                     _pad: [0; 7],
+                    bits:std::ptr::null_mut(),
                 }),
                 mirror: Box::new([0; 2]),
                 asked: u64::MAX,
             };
             heap.cells.deltas = heap.deltas.as_mut_ptr();
             heap.cells.slots = heap.slots.as_mut_ptr();
+            heap.cells.bits=heap.bits.as_mut_ptr();
             heap.cells.blocks = heap.blocks.as_mut_ptr();
             heap.cells.told = heap.told.as_mut_ptr();
             heap.mirror = Box::new([heap.cells.base, heap.cells.len]);
@@ -2774,13 +2791,13 @@ mod stub_tests {
         unsafe{std::ptr::copy_nonoverlapping(code.as_ptr(),place as *mut u8,code.len());}
         let run:unsafe extern "system" fn(usize,u64)=unsafe{std::mem::transmute(place)};
         for offset in [32usize,2044,65532,70000]{
-            heap.slots.fill(0);heap.blocks.fill(0);heap.told.fill(0);heap.cells.any=0;
+            heap.slots.fill(0);heap.bits.fill(0);heap.blocks.fill(0);heap.told.fill(0);heap.cells.any=0;
             let value=0x8877665544332211u64;
             unsafe{run(heap.title+offset,value);}
             assert_eq!(unsafe{((heap.ours+offset)as *const u64).read_unaligned()},value);
             for slot in [offset/32,(offset+7)/32]{
                 assert_eq!(heap.slots[slot],Note::Record as u8);
-                assert_eq!(heap.blocks[(slot/64)*2+1],1);
+                assert_ne!(heap.bits[slot/64]&(1u64<<(slot%64)),0);
                 assert_eq!(heap.blocks[(slot/2048)*LINE],1);
                 assert_eq!(heap.told[(slot/2048)*LINE],1);
             }
@@ -2895,7 +2912,7 @@ mod stub_tests {
                 .map(|k| k / 32)
             {
                 assert_ne!(heap.slots[slot], 0, "{name}: slot {slot} noted");
-                assert_eq!(heap.blocks[(slot/64)*2+1],1,"{name}: slot group");
+                assert_ne!(heap.bits[slot/64]&(1u64<<(slot%64)),0,"{name}: slot bit");
                 assert_eq!(
                     (
                         heap.blocks[((slot * 32) >> 16) * LINE],

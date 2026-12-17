@@ -9006,7 +9006,7 @@ mod stirling_descriptor_retire;
 pub(crate) fn relieve_descriptor_pressure(){stirling_descriptor_retire::relieve();}
 pub(crate) fn wait_descriptor_candidate()->bool{stirling_descriptor_retire::wait_pending()}
 mod uav_pool;
-mod upq;
+pub(crate) mod upq;
 pub(crate) mod watch_pipe;
 #[cfg(feature = "diagnostics")]
 mod stamps;

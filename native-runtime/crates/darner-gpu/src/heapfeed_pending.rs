@@ -122,7 +122,9 @@ impl Batch {
                 if let Some(last)=copies.last_mut().filter(|last|last.0+last.2==at) {
                     last.2+=n;
                 } else {
-                    src=src.next_multiple_of(4);
+                    let aligned=src.next_multiple_of(4);
+                    if aligned!=src{put(src,&[0u8;3][..aligned-src]);}
+                    src=aligned;
                     copies.push((at,src,n));
                 }
                 put(src,&shard.bytes[s.source..s.source+n]);
