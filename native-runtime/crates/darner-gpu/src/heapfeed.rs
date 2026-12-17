@@ -64,15 +64,16 @@ fn make()->Option<Arc<Shadow>>{
     let heap=heap?;
     let buffer=crate::heap_twin::place_plain(&host.device,&heap,0,len as u64).ok()?;
     let gpu=unsafe{buffer.GetGPUVirtualAddress()};
-    let shadow=Shadow::fed(crate::inplace::Placed{buffer,heap,backing:crate::inplace::PlacementBacking::HeapTwin,gpu,bias:0,keep:None},start as u64,len as u64);
     // Serialize first fill and producer notifications. A producer completing
     // after the snapshot will publish a later immutable range.
     let mut state=feed();
     let mut first=vec![0u8;len];
     if !crate::host::read_into(start as *const u8,&mut first){return None;}
+    let shadow=Shadow::fed(crate::inplace::Placed{buffer,heap,backing:crate::inplace::PlacementBacking::HeapTwin,gpu,bias:0,keep:None},start as u64,len as u64);
     state.pending.bytes=first;
     state.pending.replace(0,len,0);
     ACTIVE.store(true,Ordering::Release);
+    drop(state);
     crate::residency::placed(&shadow.buffer,len as u64);
     crate::cardledger::made(&host.device,&shadow.buffer,crate::cardledger::Kind::OtherLocal);
     tracing::info!(start,bytes=len,"producer-fed graphics heap: one GPU buffer, no per-resource refresh or readback");
@@ -89,11 +90,11 @@ fn snapshot(at:usize,len:usize) {
         let n=b-a;
         let offset=state.pending.bytes.len();
         state.pending.bytes.resize(offset+n,0);
-        let dst=&mut state.pending.bytes[offset..offset+n];
+        let dst=unsafe{state.pending.bytes.as_mut_ptr().add(offset)};
         // The hooked producer has finished the bytes. The protected copy
         // avoids kernel calls on the common path; failed reads fail closed.
-        let copied=crate::safecopy::on()&&unsafe{crate::safecopy::copy(dst.as_mut_ptr(),a as *const u8,n)};
-        if !copied&&!crate::host::read_into(a as *const u8,dst){
+        let copied=crate::safecopy::on()&&unsafe{crate::safecopy::copy(dst,a as *const u8,n)};
+        if !copied&&!crate::host::read_into(a as *const u8,&mut state.pending.bytes[offset..offset+n]){
             crate::host::fail(format_args!("producer-fed heap unreadable at {a:#x}+{n:#x}"));
         }
         state.pending.replace(a-start,b-start,offset);
@@ -146,13 +147,21 @@ impl Upload{
 /// native compute lane waits on that queue before running and joins it after.
 pub(crate) fn send(host:&crate::host::Host,batch:Pending){
     if batch.is_empty(){return;}
-    let Some(shadow)=FED.get().and_then(Option::as_ref)else{crate::host::fail(format_args!("producer batch without GPU heap"));};
+    let Some(shadow)=FED.wait().as_ref()else{crate::host::fail(format_args!("producer batch without GPU heap"));};
     let lock=TRANSFERS.get_or_init(||{
         let fence:ID3D12Fence=unsafe{host.device.CreateFence(0,D3D12_FENCE_FLAG_NONE)}.unwrap_or_else(|e|crate::host::fail(format_args!("heap feed fence: {e}")));
         Mutex::new(Transfers{fence,next:0,flights:Vec::new(),free:Vec::new()})
     });
     let mut t=lock.lock().unwrap_or_else(|e|e.into_inner());
-    let completed=unsafe{t.fence.GetCompletedValue()};
+    let mut completed=unsafe{t.fence.GetCompletedValue()};
+    // Bound staging pressure even if the host gets far ahead of the card.
+    while t.flights.iter().filter(|(v,_)|*v>completed).count()>=16 || t.flights.iter().filter(|(v,_)|*v>completed).map(|(_,u)|u.capacity).sum::<usize>()>256<<20 {
+        let Some(oldest)=t.flights.iter().map(|(v,_)|*v).filter(|v|*v>completed).min() else{break;};
+        // A null event is a synchronous fence wait (only under backpressure).
+        unsafe{t.fence.SetEventOnCompletion(oldest,Default::default())}.unwrap_or_else(|e|crate::host::fail(format_args!("heap feed staging wait: {e}")));
+        completed=unsafe{t.fence.GetCompletedValue()};
+        if completed==u64::MAX||completed<oldest{crate::host::fail(format_args!("heap feed staging fence did not complete"));}
+    }
     if completed==u64::MAX{crate::host::fail(format_args!("heap feed fence device removed"));}
     let mut i=0;while i<t.flights.len(){
         if t.flights[i].0<=completed {
