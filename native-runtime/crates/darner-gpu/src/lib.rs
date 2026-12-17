@@ -131,6 +131,8 @@ pub mod heapfeed;
 #[cfg(windows)]
 mod heapfeed_pending;
 #[cfg(windows)]
+mod causal_log;
+#[cfg(windows)]
 mod host;
 #[cfg(windows)]
 pub use host::{settings_pad_capture, settings_pad_key};
