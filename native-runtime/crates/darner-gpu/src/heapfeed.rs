@@ -1,8 +1,8 @@
 //! Producer-fed graphics heap. One device-local buffer, exact immutable CPU
 //! snapshots, ordered GPU uploads, and fence-retired staging allocations.
 //! Only the verified title reservation uses this path.
-use std::sync::{Arc,Mutex,OnceLock,RwLock};
-use std::sync::atomic::{AtomicBool,AtomicU32,AtomicU64,Ordering};
+use std::sync::{Arc,Mutex,OnceLock};
+use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 use crate::shadow::Shadow;
@@ -31,31 +31,59 @@ static BAR_BATCHES:AtomicU64=AtomicU64::new(0);
 static COPY_QUEUE_BYTES:AtomicU64=AtomicU64::new(0);
 static MAPPED_BYTES:AtomicU64=AtomicU64::new(0);
 static FALLBACK_BYTES:AtomicU64=AtomicU64::new(0);
-const SHARDS:usize=16;
-const STRIPE:usize=16<<20;
-struct Feed {
-    // Shared admission for ordinary producers; exclusive only at a submission
-    // frontier, ownership change or cross-stripe announcement.
-    ranges:RwLock<Vec<(usize,usize)>>,
-    shards:[Mutex<LivePending>;SHARDS],
-    dirty:AtomicU32,
-}
+const SHARDS:usize=64;
+const STRIPE:usize=4<<20;
+struct Shard { pending:LivePending, gpu_ranges:Vec<(usize,usize)> }
+struct Feed { shards:[Mutex<Shard>;SHARDS] }
 static FEED:OnceLock<Feed>=OnceLock::new();
 fn feed()->&'static Feed {
-    FEED.get_or_init(||Feed{ranges:RwLock::new(Vec::new()),shards:std::array::from_fn(|_|Mutex::new(LivePending::default())),dirty:AtomicU32::new(0)})
+    FEED.get_or_init(||Feed{shards:std::array::from_fn(|_|Mutex::new(Shard{pending:LivePending::default(),gpu_ranges:Vec::new()}))})
 }
 fn shard(at:usize)->usize{(at/STRIPE)%SHARDS}
 fn stripe_end(at:usize)->usize{(at/STRIPE+1)*STRIPE}
-fn shard_lock(f:&Feed,at:usize)->std::sync::MutexGuard<'_,LivePending>{
-    f.shards[shard(at)].lock().unwrap_or_else(|e|e.into_inner())
+fn shard_lock(f:&Feed,index:usize)->std::sync::MutexGuard<'_,Shard>{
+    f.shards[index].lock().unwrap_or_else(|e|e.into_inner())
+}
+/// Cuts, initialization and ownership changes acquire the same ordered
+/// stripe locks as multi-stripe producers. No global reader/writer gate is
+/// touched by ordinary single-stripe writers.
+fn all_shards(f:&Feed)->[std::sync::MutexGuard<'_,Shard>;SHARDS]{
+    std::array::from_fn(|i|shard_lock(f,i))
+}
+fn stripe_mask(at:usize,len:usize)->u64{
+    if len==0{return 0;}
+    let first=at/STRIPE;let last=(at+len-1)/STRIPE;
+    if last-first>=SHARDS-1{return u64::MAX;}
+    (first..=last).fold(0,|mask,i|mask|(1u64<<(i%SHARDS)))
 }
 
 const PAGE_SHIFT:usize=32;
 const PAGE_MASK:usize=(1usize<<PAGE_SHIFT)-1;
 const PAGE_BUDGET:u64=384<<20;
-const PAGE_SPARE:usize=32<<20;
+const PAGE_SPARE:usize=192<<20;
+const MIN_PAGE:usize=256<<10;
+const PAGE_CLASSES:usize=12;
 static PAGE_BYTES:AtomicU64=AtomicU64::new(0);
-static PAGES:Mutex<Vec<SnapshotPage>>=Mutex::new(Vec::new());
+struct PagePool{classes:[Vec<SnapshotPage>;PAGE_CLASSES],bytes:usize}
+impl PagePool{
+    fn new()->Self{Self{classes:std::array::from_fn(|_|Vec::new()),bytes:0}}
+    fn class(cap:usize)->usize{(cap.trailing_zeros() as usize).saturating_sub(MIN_PAGE.trailing_zeros()as usize).min(PAGE_CLASSES-1)}
+    fn take(&mut self,n:usize)->Option<SnapshotPage>{
+        for c in Self::class(n)..PAGE_CLASSES{
+            let v=&mut self.classes[c];
+            if let Some(i)=v.iter().position(|p|p.capacity>=n){
+                let mut p=v.swap_remove(i);self.bytes-=p.capacity;p.used=0;return Some(p);
+            }
+        }None
+    }
+    fn evict(&mut self)->Option<SnapshotPage>{
+        for v in self.classes.iter_mut().rev(){
+            if let Some(p)=v.pop(){self.bytes-=p.capacity;return Some(p);}
+        }None
+    }
+}
+static PAGES:OnceLock<Mutex<PagePool>>=OnceLock::new();
+fn page_pool()->&'static Mutex<PagePool>{PAGES.get_or_init(||Mutex::new(PagePool::new()))}
 struct SnapshotPage{
     resource:ID3D12Resource, ptr:usize, capacity:usize, used:usize, bar:bool, write_combined:bool,
 }
@@ -67,14 +95,17 @@ impl Drop for SnapshotPage {
 }
 impl SnapshotPage {
     fn take(n:usize)->Option<Self>{
-        {
-            let mut free=PAGES.lock().unwrap_or_else(|e|e.into_inner());
-            if let Some(i)=free.iter().enumerate().filter(|(_,p)|p.capacity>=n).min_by_key(|(_,p)|p.capacity).map(|(i,_)|i){
-                let mut p=free.swap_remove(i);p.used=0;diag::add(C::PagesReuse,1);return Some(p);
-            }
+        let cap=n.max(MIN_PAGE).checked_next_power_of_two()?;
+        // Prefer the exact size class. Never destroy a resource while the
+        // pool mutex is held, including eviction under the hard budget.
+        loop{
+            let mut free=page_pool().lock().unwrap_or_else(|e|e.into_inner());
+            if let Some(p)=free.take(cap){diag::add(C::PagesReuse,1);return Some(p);}
+            if PAGE_BYTES.fetch_update(Ordering::AcqRel,Ordering::Relaxed,|v|v.checked_add(cap as u64).filter(|&n|n<=PAGE_BUDGET)).is_ok(){break;}
+            let evicted=free.evict();drop(free);
+            if evicted.is_none(){diag::add(C::PagesRefused,1);return None;}
+            drop(evicted);
         }
-        let cap=n.max(64<<10).checked_next_power_of_two()?;
-        if PAGE_BYTES.fetch_update(Ordering::AcqRel,Ordering::Relaxed,|v|v.checked_add(cap as u64).filter(|&n|n<=PAGE_BUDGET)).is_err(){diag::add(C::PagesRefused,1);return None;}
         let phase=diag::now();
         let made=(||{
             let host=crate::host::host_made()?;
@@ -92,8 +123,10 @@ impl SnapshotPage {
     }
     fn put(mut self){
         self.used=0;
-        let mut free=PAGES.lock().unwrap_or_else(|e|e.into_inner());
-        if self.capacity<=4<<20 && free.iter().map(|p|p.capacity).sum::<usize>()+self.capacity<=PAGE_SPARE{free.push(self);}
+        let mut free=page_pool().lock().unwrap_or_else(|e|e.into_inner());
+        if self.capacity<=16<<20 && free.bytes+self.capacity<=PAGE_SPARE{
+            let c=PagePool::class(self.capacity);free.bytes+=self.capacity;free.classes[c].push(self);
+        }else{drop(free);drop(self);}
     }
     fn reserve(&mut self,n:usize)->Option<(usize,usize)>{
         let at=self.used.next_multiple_of(4);
@@ -186,22 +219,21 @@ fn make()->Option<Arc<Shadow>>{
     // Serialize first fill and producer notifications. A producer completing
     // after the snapshot will publish a later immutable range.
     let f=feed();
-    let gate=f.ranges.write().unwrap_or_else(|e|e.into_inner());
+    let mut gates=all_shards(f);
     let mut at=0;
     while at<len {
         let end=stripe_end(at).min(len);
         let mut first=vec![0u8;end-at];
         if !crate::host::read_into((start+at) as *const u8,&mut first){return None;}
-        let mut p=shard_lock(f,at);
+        let p=&mut gates[shard(at)].pending;
         let source=p.pending.bytes.len();
         if source==0 {p.pending.bytes=first;}else{p.pending.bytes.extend_from_slice(&first);}
         p.pending.replace(at,end,source);
-        f.dirty.fetch_or(1u32<<shard(at),Ordering::Relaxed);
         at=end;
     }
     let shadow=Shadow::fed(crate::inplace::Placed{buffer,heap,backing:crate::inplace::PlacementBacking::HeapTwin,gpu,bias:0,keep:None},start as u64,len as u64);
     ACTIVE.store(true,Ordering::Release);
-    drop(gate);
+    drop(gates);
     crate::residency::placed(&shadow.buffer,len as u64);
     crate::cardledger::made(&host.device,&shadow.buffer,crate::cardledger::Kind::OtherLocal);
     tracing::info!(start,bytes=len,"producer-fed graphics heap: one GPU buffer, no per-resource refresh or readback");
@@ -210,7 +242,6 @@ fn make()->Option<Arc<Shadow>>{
 fn snapshot_piece(p:&mut LivePending,start:usize,a:usize,b:usize){
     let n=b-a;
     let sample=diag::sampled(true);if sample.is_some(){diag::add(C::ProducerSamples,1);}
-    let empty=p.pending.is_empty();
     let source;
     if let Some((index,dst,write_combined))=p.reserve_mapped(n){
         source=index;
@@ -248,43 +279,41 @@ fn snapshot_piece(p:&mut LivePending,start:usize,a:usize,b:usize){
     }
     let t=sample.map(|_|std::time::Instant::now());
     p.pending.replace_external(a-start,b-start,source);
-    if empty{feed().dirty.fetch_or(1u32<<shard(a-start),Ordering::Relaxed);}
     EVENTS.fetch_add(1,Ordering::Relaxed);BYTES.fetch_add(n as u64,Ordering::Relaxed);
     p.compact_cpu();
     diag::elapsed(C::ProducerJournalNs,t);
+}
+fn snapshot_stripe(s:&mut Shard,start:usize,a:usize,b:usize){
+    if s.gpu_ranges.iter().all(|&(x,y)|y<=a||x>=b){
+        snapshot_piece(&mut s.pending,start,a,b);
+    }else{
+        for (a,b) in outside(a,b,&s.gpu_ranges){snapshot_piece(&mut s.pending,start,a,b);}
+    }
 }
 fn snapshot(at:usize,len:usize,kind:usize) {
     if !on(){return;}
     let Some((at,len))=RANGE.get().and_then(|&bounds|clip(at,len,bounds))else{return;};
     let start=RANGE.get().unwrap().0;
-    let f=feed();
-    let rel=at-start;
+    let f=feed();let rel=at-start;
     diag::event(kind,len);
-    let sampled=diag::sampled(false);if sampled.is_some(){diag::add(C::ProducerGateSamples,1);}
-    if rel/STRIPE==(rel+len-1)/STRIPE {
-        let ranges=f.ranges.read().unwrap_or_else(|e|e.into_inner());
-        diag::elapsed(C::ProducerGateNs,sampled);
-        if !active(){return;}
-        let t=sampled.map(|_|std::time::Instant::now());
-        let mut p=shard_lock(f,rel);
-        diag::elapsed(C::ProducerShardNs,t);if t.is_some(){diag::add(C::ProducerShardSamples,1);}
-        if ranges.iter().all(|&(a,b)|b<=at||a>=at+len) {
-            snapshot_piece(&mut p,start,at,at+len);
-        }else{
-            for (a,b) in outside(at,at+len,&ranges){snapshot_piece(&mut p,start,a,b);}
-        }
+    let sampled=diag::sampled(false);if sampled.is_some(){diag::add(C::ProducerShardSamples,1);}
+    if rel/STRIPE==(rel+len-1)/STRIPE{
+        let mut p=shard_lock(f,shard(rel));
+        diag::elapsed(C::ProducerShardNs,sampled);
+        if active(){snapshot_stripe(&mut p,start,at,at+len);}
     }else{
-        // Cross-stripe events are indivisible at the submission frontier
-        // and relative to overlapping producers.
-        let ranges=f.ranges.write().unwrap_or_else(|e|e.into_inner());
-        diag::elapsed(C::ProducerGateNs,sampled);
+        // Acquire only touched stripes, in the same total order as cuts.
+        // Cross-stripe writes are atomic with respect to a submission cut.
+        let mask=stripe_mask(rel,len);
+        let mut guards:[Option<std::sync::MutexGuard<'_,Shard>>;SHARDS]=std::array::from_fn(|i|
+            (mask&(1u64<<i)!=0).then(||shard_lock(f,i)));
+        diag::elapsed(C::ProducerShardNs,sampled);
         if !active(){return;}
-        for (mut a,b) in outside(at,at+len,&ranges){
-            while a<b {
-                let end=(start+stripe_end(a-start)).min(b);
-                snapshot_piece(&mut shard_lock(f,a-start),start,a,end);
-                a=end;
-            }
+        let mut a=at;
+        while a<at+len{
+            let end=(start+stripe_end(a-start)).min(at+len);
+            snapshot_stripe(guards[shard(a-start)].as_mut().unwrap(),start,a,end);
+            a=end;
         }
     }
 }
@@ -292,10 +321,17 @@ pub fn written(at:usize,len:usize,event:Event){snapshot(at,len,event as usize);}
 pub(crate) fn layer_wrote(at:usize,len:usize){if active(){snapshot(at,len,8);}}
 pub fn cards_own(ranges:&[(usize,usize)]){
     if !on(){return;}
-    let mut state=feed().ranges.write().unwrap_or_else(|e|e.into_inner());
-    state.clear();
-    state.extend(ranges.iter().copied().filter(|&(a,b)|a<b));
-    state.sort_unstable();
+    let Some(&(start,end))=RANGE.get()else{return;};
+    let mut gates=all_shards(feed());
+    for g in &mut gates{g.gpu_ranges.clear();}
+    for &(a,b) in ranges{
+        let mut a=a.max(start);let b=b.min(end);
+        while a<b{
+            let stop=(start+stripe_end(a-start)).min(b);
+            gates[shard(a-start)].gpu_ranges.push((a,stop));a=stop;
+        }
+    }
+    for g in &mut gates{g.gpu_ranges.sort_unstable();}
 }
 pub fn transient_pool(_range:(usize,usize)){}
 pub fn regions(_regions:&[Region]){}
@@ -317,11 +353,14 @@ pub(crate) fn cut()->Batch{
     let began=std::time::Instant::now();
     let f=feed();
     let gate_time=diag::now();
-    let _gate=f.ranges.write().unwrap_or_else(|e|e.into_inner());
+    let mut gates=all_shards(f);
     diag::elapsed(C::CutGateNs,gate_time);
-    let dirty=f.dirty.swap(0,Ordering::Relaxed);
-    if dirty==0{diag::add(C::CutEmpty,1);return Batch::default();}
-    let shards=f.shards.iter().enumerate().filter(|(i,_)|dirty&(1u32<<i)!=0).map(|(_,p)|std::mem::take(&mut *p.lock().unwrap_or_else(|e|e.into_inner()))).collect();
+    let mut shards=Vec::new();
+    for g in &mut gates{
+        if !g.pending.pending.is_empty(){shards.push(std::mem::take(&mut g.pending));}
+    }
+    drop(gates);
+    if shards.is_empty(){diag::add(C::CutEmpty,1);return Batch::default();}
     CUTS.fetch_add(1,Ordering::Relaxed);
     SNAPSHOT_US.fetch_add(began.elapsed().as_micros() as u64,Ordering::Relaxed);
     Batch{shards}
@@ -721,6 +760,12 @@ mod tests{
         let joined=UploadPlan::join(&[a,b],&[0,256]);
         assert_eq!(joined.scatter,vec![[0,0,4,0],[12,260,8,0]]);
         assert_eq!(joined.native,vec![(5,4,3),(24,268,1)]);
+    }
+    #[test]fn stripe_masks_include_every_touched_stripe_and_wrap(){
+        assert_eq!(stripe_mask(STRIPE-1,2),3);
+        assert_eq!(stripe_mask(STRIPE*63+STRIPE-1,2),(1u64<<63)|1);
+        assert_eq!(stripe_mask(1,STRIPE*64),u64::MAX);
+        assert_eq!(stripe_mask(0,0),0);
     }
     #[test]fn clips_to_registered_graphics_heap(){
         assert_eq!(clip(90,20,(100,200)),Some((100,10)));assert_eq!(clip(190,20,(100,200)),Some((190,10)));

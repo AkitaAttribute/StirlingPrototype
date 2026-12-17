@@ -10,14 +10,56 @@ struct TableKey { mapping:u64, words:Vec<[u32;3]> }
 struct Tables{frame:u64,keys:HashMap<TableKey,u64>}
 static TABLES:OnceLock<Mutex<Tables>>=OnceLock::new();
 static NEXT:AtomicU64=AtomicU64::new(1);
+use crate::stirling_renderer::certificates::{Certificate,Version};
+struct TableMemo {cert:Certificate, id:u64, mapping:u64, shadow:u64, virtual_table:bool}
+const TABLE_MEMOS:usize=256;
+static TABLE_PROOF_HITS:AtomicU64=AtomicU64::new(0);
+static TABLE_PROOF_MISSES:AtomicU64=AtomicU64::new(0);
+pub(crate) fn table_proof_stats()->[u64;2]{
+    [TABLE_PROOF_HITS.swap(0,Ordering::Relaxed),TABLE_PROOF_MISSES.swap(0,Ordering::Relaxed)]
+}
+fn table_range(table:u64,n:u32)->Option<(usize,usize)>{
+    let from=usize::try_from(table).ok()?;
+    let to=from.checked_add(usize::try_from(n).ok()?.checked_mul(32)?)?;
+    Certificate::eligible(from,to).then_some((from,to))
+}
 #[derive(Default)]
 pub(crate) struct LocalTables{
     keys:HashMap<std::sync::Arc<[[u32;3]]>,u64>,
     last:Option<(std::sync::Arc<[[u32;3]]>,u64)>,
     words:Vec<[u32;3]>,
+    memo:HashMap<(u64,u32),TableMemo>,
 }
 impl LocalTables{
-    pub(crate) fn clear(&mut self){self.keys.clear();self.last=None;self.words.clear();}
+    pub(crate) fn clear(&mut self){self.keys.clear();self.last=None;self.words.clear();self.memo.clear();}
+    /// A cached identity never bypasses resource preparation. It only
+    /// replaces the record read and hash when a guard/owner still certifies
+    /// the exact descriptor byte range and mapping generation.
+    pub(crate) fn memo_hit(&self,table:u64,n:u32,mapping:u64,shadow:u64,virtual_table:bool)->Option<u64>{
+        let m=self.memo.get(&(table,n))?;
+        let (from,to)=table_range(table,n)?;
+        let same=m.id!=0&&m.mapping==mapping&&m.shadow==shadow&&m.virtual_table==virtual_table
+            &&crate::watch::certificate_visible(from,to)&&m.cert.current(from,to,mapping)
+            &&crate::watch::changes()==mapping&&crate::heap_hooks::watch_quiet();
+        same.then_some(m.id)
+    }
+    pub(crate) fn memo_begin(&mut self,table:u64,n:u32,mapping:u64)->Option<Version>{
+        static ON:OnceLock<bool>=OnceLock::new();
+        if !*ON.get_or_init(||std::env::var_os("STIRLING_DESCRIPTOR_CERTIFICATES").is_none_or(|v|v!="0")){return None;}
+        let (from,to)=table_range(table,n)?;
+        if mapping&1!=0||!crate::watch::certificate_visible(from,to){return None;}
+        if self.memo.len()>=TABLE_MEMOS&&!self.memo.contains_key(&(table,n)){return None;}
+        let m=self.memo.entry((table,n)).or_insert_with(||TableMemo{cert:Certificate::new(from,to),id:0,mapping:0,shadow:0,virtual_table:false});
+        Some(m.cert.version())
+    }
+    pub(crate) fn memo_publish(&mut self,table:u64,n:u32,mapping:u64,shadow:u64,virtual_table:bool,id:u64,version:Version){
+        let Some((from,to))=table_range(table,n)else{return;};
+        let Some(m)=self.memo.get_mut(&(table,n))else{return;};
+        if crate::watch::changes()!=mapping||!crate::watch::certificate_visible(from,to)||version!=m.cert.version(){return;}
+        m.cert.publish(from,to,mapping,version);
+        if m.cert.current(from,to,mapping){m.id=id;m.mapping=mapping;m.shadow=shadow;m.virtual_table=virtual_table;}
+    }
+    pub(crate) fn memo_result(hit:bool){if hit{TABLE_PROOF_HITS.fetch_add(1,Ordering::Relaxed);}else{TABLE_PROOF_MISSES.fetch_add(1,Ordering::Relaxed);}}
     /// Scratch contains no persistent identity; read every record anew.
     pub(crate) fn take_words(&mut self)->Vec<[u32;3]>{std::mem::take(&mut self.words)}
     pub(crate) fn recycle_words(&mut self,mut words:Vec<[u32;3]>){
@@ -42,6 +84,14 @@ impl LocalTables{
         }
         id
     }
+}
+#[cfg(test)]
+#[test]
+fn descriptor_certificate_range_rejects_overflow_and_empty(){
+    assert_eq!(table_range(0x10000,1),Some((0x10000,0x10020)));
+    assert_eq!(table_range(0x10000,0),None);
+    assert_eq!(table_range(u64::MAX,2),None);
+    assert_eq!(table_range(0x10000,32769),None);
 }
 #[cfg(test)]
 #[test]

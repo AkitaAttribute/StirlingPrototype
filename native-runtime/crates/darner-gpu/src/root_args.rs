@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = crate::switch::on("DARNER_ROOT_ARG_SKIP");
+        let on = std::env::var_os("DARNER_ROOT_ARG_SKIP").is_none_or(|v|v!="0");
         if on {
             tracing::info!("DARNER_ROOT_ARG_SKIP=1: graphics root arguments the host list already holds are not set again");
         }

@@ -3953,9 +3953,12 @@ fn published(start: usize, end: usize) -> bool {
 pub(crate) fn certificate_visible(start: usize, end: usize) -> bool {
     if start >= end { return false; }
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    let guarded=PROTECTED.all(first,last);
+    let owner=if guarded{false}else{owned(first,last)};
+    if !guarded&&!owner{return false;}
     crate::heap_hooks::tell_watch();
-    (PROTECTED.all(first, last) && !unsettled(first, last) &&
-        published_after_tell(start, end)) || owned(first, last)
+    let visible=if guarded{PROTECTED.all(first,last)&&!unsettled(first,last)&&published_after_tell(start,end)}else{owned(first,last)};
+    visible&&crate::heap_hooks::watch_quiet()
 }
 
 fn published_after_tell(start: usize, end: usize) -> bool {
