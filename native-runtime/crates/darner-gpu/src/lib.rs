@@ -127,6 +127,8 @@ mod stirling_heap_events;
 #[cfg(windows)]
 pub mod heap_hooks;
 #[cfg(windows)]
+pub mod heapfeed;
+#[cfg(windows)]
 mod host;
 #[cfg(windows)]
 pub use host::{settings_pad_capture, settings_pad_key};
@@ -261,6 +263,7 @@ mod marks;
 #[cfg(windows)]
 pub fn heap_twin_layout(total: usize, prefix: usize, kind: u32) {
     heap_twin::set_layout(heap_twin::Layout { total, prefix, kind });
+    heapfeed::layout(total, prefix, kind);
 }
 
 /// With `DARNER_HEAP_TWIN=1` and the build's heap known: the allocation type

@@ -185,6 +185,7 @@ dependencies = [
  "darner-shader",
  "memchr",
  "tempfile",
+ "tracing",
  "walkdir",
  "windows-sys",
 ]

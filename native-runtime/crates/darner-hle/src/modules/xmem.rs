@@ -579,6 +579,7 @@ pub extern "system" fn XMemVirtualAlloc(
             0
         },
     };
+    let requested_kind = kind;
     let asked = protect;
     let mut protect = match protect & HOST_PROTECTION {
         0 => PAGE_NOACCESS,
@@ -776,6 +777,9 @@ pub extern "system" fn XMemVirtualAlloc(
         noncoherent_no_back(asked as u64, flags, at as usize, size);
     }
     note_protection(asked, kind, flags, at as usize, size);
+    if !at.is_null() && constrained && flags & ADDRESS_32BIT != 0 {
+        darner_gpu::heapfeed::reservation(at as usize, size, requested_kind);
+    }
     at
 }
 
