@@ -77,6 +77,12 @@ jobs:
       - name: Execute native descriptor hook publication test
         working-directory: native-runtime
         run: cargo +stable test --release --locked --target x86_64-pc-windows-msvc -p darner-loader --lib synthetic_group_publication_executes_real_stub -- --nocapture
+      - name: Verify title graphics producer range clipping
+        working-directory: native-runtime
+        run: cargo +stable test --release --locked --target x86_64-pc-windows-msvc -p darner-gpu --lib heapfeed::tests -- --nocapture
+      - name: Verify title graphics producer range collection
+        working-directory: native-runtime
+        run: cargo +stable test --release --locked --target x86_64-pc-windows-msvc -p darner --bin darner heap_events::tests -- --nocapture
       - name: Verify live deferred raster packet boundaries
         working-directory: native-runtime
         env:
