@@ -101,9 +101,10 @@ pub struct Cells {
     told: AtomicPtr<AtomicU8>,
     any: AtomicU8,
     _pad: [u8; 7],
+    bits:AtomicPtr<AtomicU64>,
 }
 
-const _: () = assert!(size_of::<Cells>() == 56);
+const _: () = assert!(size_of::<Cells>() == 64);
 
 static CELLS: Cells = Cells {
     base: AtomicU64::new(0),
@@ -114,6 +115,7 @@ static CELLS: Cells = Cells {
     told: AtomicPtr::new(std::ptr::null_mut()),
     any: AtomicU8::new(0),
     _pad: [0; 7],
+    bits:AtomicPtr::new(std::ptr::null_mut()),
 };
 
 /// Where the stubs' cells are, for `heap_sites::apply`.
@@ -206,6 +208,7 @@ struct Tables {
     blocks: usize,
     slots: &'static [AtomicU8],
     marks: &'static [AtomicU8],
+    bits: &'static [AtomicU64],
 }
 
 static ADOPTED: std::sync::RwLock<Option<Tables>> = std::sync::RwLock::new(None);
@@ -257,7 +260,9 @@ fn adopt_now(start: usize, count: usize) -> bool {
     );
     // Everything written before: the first round reads the heap whole.
     slots[..count].iter().for_each(|s| s.store(RECORD, Relaxed));
-    groups::mark_range(marks,0,count);
+    let bits:&'static [AtomicU64]=Box::leak((0..(count+1).div_ceil(64)).map(|_|AtomicU64::new(0)).collect());
+    groups::mark_range(marks,bits,0,count);
+    CELLS.bits.store(bits.as_ptr().cast_mut(),Release);
     CELLS.deltas.store(deltas.as_ptr().cast_mut(), Release);
     CELLS.slots.store(slots.as_ptr().cast_mut(), Release);
     CELLS.blocks.store(marks.as_ptr().cast_mut(), Release);
@@ -274,6 +279,7 @@ fn adopt_now(start: usize, count: usize) -> bool {
         blocks,
         slots,
         marks,
+        bits,
     });
     tracing::info!(
         start = format_args!("{start:#x}"),
@@ -411,7 +417,8 @@ fn note(at: usize, n: usize, note: u8) {
         }
         // SAFETY: the leaked mark array has one extra cache line.
         let marks=std::slice::from_raw_parts(marks,(len.div_ceil(BLOCK)+1)*LINE);
-        groups::mark_range(marks,(from-base)/SLOT,(to-1-base)/SLOT+1);
+        let bits=std::slice::from_raw_parts(CELLS.bits.load(Acquire),(len/SLOT+1).div_ceil(64));
+        groups::mark_range(marks,bits,(from-base)/SLOT,(to-1-base)/SLOT+1);
         for block in (from - base) / BLOCK..=(to - 1 - base) / BLOCK {
             if (*told.add(block * LINE)).swap(1, AcqRel) == 0 {
                 CELLS.any.store(1, Release);
@@ -434,7 +441,8 @@ pub(crate) fn retry_records(at:usize,n:usize){
             let _=(*slots.add(slot)).compare_exchange(0,RECORD,AcqRel,Acquire);
         }
         let marks=std::slice::from_raw_parts(marks,(len.div_ceil(BLOCK)+1)*LINE);
-        groups::mark_range(marks,(from-base)/SLOT,(to-1-base)/SLOT+1);
+        let bits=std::slice::from_raw_parts(CELLS.bits.load(Acquire),(len/SLOT+1).div_ceil(64));
+        groups::mark_range(marks,bits,(from-base)/SLOT,(to-1-base)/SLOT+1);
     }
 }
 
@@ -681,7 +689,7 @@ pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
     let t = adopted.as_ref().filter(|t| t.start == start as usize)?;
     let mut runs: Vec<(u32, u32)> = Vec::new();
     let mut seen = [0u64; 4];
-    let scan=groups::drain(t.marks,&t.slots[..t.count],|index,state|{
+    let scan=groups::drain(t.marks,t.bits,&t.slots[..t.count],|index,state|{
         seen[usize::from(state.min(3))]+=1;
         if state!=RECORD{return;}
         let index=index as u32;
@@ -1160,6 +1168,7 @@ mod tests {
             let t = t.as_ref().unwrap();
             t.slots.iter().for_each(|s| s.store(0, Relaxed));
             t.marks.iter().for_each(|m| m.store(0, Relaxed));
+            t.bits.iter().for_each(|m|m.store(0,Relaxed));
             CELLS.any.store(0, Relaxed);
             let deltas = CELLS.deltas.load(Acquire);
             for block in 0..=t.blocks {

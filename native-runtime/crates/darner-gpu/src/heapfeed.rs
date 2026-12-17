@@ -2,7 +2,7 @@
 //! snapshots, ordered GPU uploads, and fence-retired staging allocations.
 //! Only the verified title reservation uses this path.
 use std::sync::{Arc,Mutex,OnceLock,RwLock};
-use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
+use std::sync::atomic::{AtomicBool,AtomicU32,AtomicU64,Ordering};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 use crate::shadow::Shadow;
@@ -24,6 +24,8 @@ static SCATTER_RANGES:AtomicU64=AtomicU64::new(0);
 static CUTS:AtomicU64=AtomicU64::new(0);
 static SNAPSHOT_US:AtomicU64=AtomicU64::new(0);
 static SEND_US:AtomicU64=AtomicU64::new(0);
+static COPY_QUEUE_BATCHES:AtomicU64=AtomicU64::new(0);
+static BAR_BATCHES:AtomicU64=AtomicU64::new(0);
 const SHARDS:usize=16;
 const STRIPE:usize=16<<20;
 struct Feed {
@@ -31,10 +33,11 @@ struct Feed {
     // frontier, ownership change or cross-stripe announcement.
     ranges:RwLock<Vec<(usize,usize)>>,
     shards:[Mutex<Pending>;SHARDS],
+    dirty:AtomicU32,
 }
 static FEED:OnceLock<Feed>=OnceLock::new();
 fn feed()->&'static Feed {
-    FEED.get_or_init(||Feed{ranges:RwLock::new(Vec::new()),shards:std::array::from_fn(|_|Mutex::new(Pending::default()))})
+    FEED.get_or_init(||Feed{ranges:RwLock::new(Vec::new()),shards:std::array::from_fn(|_|Mutex::new(Pending::default())),dirty:AtomicU32::new(0)})
 }
 fn shard(at:usize)->usize{(at/STRIPE)%SHARDS}
 fn stripe_end(at:usize)->usize{(at/STRIPE+1)*STRIPE}
@@ -96,6 +99,7 @@ fn make()->Option<Arc<Shadow>>{
         let source=p.bytes.len();
         if source==0 {p.bytes=first;}else{p.bytes.extend_from_slice(&first);}
         p.replace(at,end,source);
+        f.dirty.fetch_or(1u32<<shard(at),Ordering::Relaxed);
         at=end;
     }
     let shadow=Shadow::fed(crate::inplace::Placed{buffer,heap,backing:crate::inplace::PlacementBacking::HeapTwin,gpu,bias:0,keep:None},start as u64,len as u64);
@@ -121,7 +125,9 @@ fn snapshot_piece(p:&mut Pending,start:usize,a:usize,b:usize){
             crate::host::fail(format_args!("producer-fed heap unreadable at {a:#x}+{n:#x}"));
         }
     }
+    let empty=p.is_empty();
     p.replace(a-start,b-start,offset);
+    if empty{feed().dirty.fetch_or(1u32<<shard(a-start),Ordering::Relaxed);}
     EVENTS.fetch_add(1,Ordering::Relaxed);BYTES.fetch_add(n as u64,Ordering::Relaxed);
     // Cap stale snapshots per shard instead of walking the global journal.
     if p.bytes.len()>16<<20 && p.bytes.len()>p.len().saturating_mul(2){p.compact();}
@@ -172,7 +178,8 @@ pub fn flipped(){
         copies=COPIES.swap(0,Ordering::Relaxed),uploaded_bytes=SENT.swap(0,Ordering::Relaxed),
         scatter_ranges=SCATTER_RANGES.swap(0,Ordering::Relaxed),dispatches=DISPATCHES.swap(0,Ordering::Relaxed),
         native_copies=NATIVE_COPIES.swap(0,Ordering::Relaxed),cuts=CUTS.swap(0,Ordering::Relaxed),
-        cut_us=SNAPSHOT_US.swap(0,Ordering::Relaxed),send_us=SEND_US.swap(0,Ordering::Relaxed),"producer-fed graphics heap statistics");}
+        cut_us=SNAPSHOT_US.swap(0,Ordering::Relaxed),send_us=SEND_US.swap(0,Ordering::Relaxed),
+        copy_queue_batches=COPY_QUEUE_BATCHES.swap(0,Ordering::Relaxed),bar_batches=BAR_BATCHES.swap(0,Ordering::Relaxed),"producer-fed graphics heap statistics");}
 }
 /// Taken under Host's ordered submission lock and retained by a split handoff.
 /// Producers publishing after this cut cannot mutate the batch.
@@ -181,12 +188,14 @@ pub(crate) fn cut()->Batch{
     let began=std::time::Instant::now();
     let f=feed();
     let _gate=f.ranges.write().unwrap_or_else(|e|e.into_inner());
-    let shards=f.shards.iter().map(|p|std::mem::take(&mut *p.lock().unwrap_or_else(|e|e.into_inner()))).collect();
+    let dirty=f.dirty.swap(0,Ordering::Relaxed);
+    if dirty==0{return Batch::default();}
+    let shards=f.shards.iter().enumerate().filter(|(i,_)|dirty&(1u32<<i)!=0).map(|(_,p)|std::mem::take(&mut *p.lock().unwrap_or_else(|e|e.into_inner()))).collect();
     CUTS.fetch_add(1,Ordering::Relaxed);
     SNAPSHOT_US.fetch_add(began.elapsed().as_micros() as u64,Ordering::Relaxed);
     Batch{shards}
 }
-struct Upload{resource:ID3D12Resource,mapped:usize,capacity:usize,allocator:ID3D12CommandAllocator,list:ID3D12GraphicsCommandList}
+struct Upload{resource:ID3D12Resource,mapped:usize,capacity:usize,allocator:ID3D12CommandAllocator,list:ID3D12GraphicsCommandList,bar:bool,bounce:Option<crate::host::upq::Slot>}
 // SAFETY: COM objects are free-threaded; CPU mapping and allocator/list are
 // exclusively used by the sender and never reused before their fence.
 unsafe impl Send for Upload{}
@@ -198,12 +207,16 @@ static TRANSFERS:OnceLock<Mutex<Transfers>>=OnceLock::new();
 impl Upload{
     fn new(host:&crate::host::Host,n:usize)->Option<Self>{
         let capacity=n.max(64<<10).checked_next_power_of_two()?;
-        let (resource,mapped)=host.upload_buffer_own(capacity as u64)?;
+        static BAR:OnceLock<bool>=OnceLock::new();
+        let card=capacity<=16<<20 && *BAR.get_or_init(||std::env::var_os("STIRLING_HEAP_BAR").is_none_or(|v|v!="0")) && host.video_memory().is_some_and(|v|v[0].saturating_sub(v[1])>=2<<30);
+        let mapped_card=if card{host.mapped_card_buffer(capacity as u64,false)}else{None};
+        let bar=mapped_card.is_some();
+        let (resource,mapped)=mapped_card.or_else(||host.upload_buffer_own(capacity as u64))?;
         // SAFETY: ordinary direct-queue allocator and command list creation.
         let allocator:ID3D12CommandAllocator=unsafe{host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)}.ok()?;
         let list:ID3D12GraphicsCommandList=unsafe{host.device.CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,&allocator,None)}.ok()?;
         unsafe{list.Close()}.ok()?;
-        Some(Self{resource,mapped:mapped as usize,capacity,allocator,list})
+        Some(Self{resource,mapped:mapped as usize,capacity,allocator,list,bar,bounce:None})
     }
 }
 /// Runs ahead of the consuming lists on their ordered direct queue. The
@@ -229,26 +242,42 @@ pub(crate) fn send(host:&crate::host::Host,batch:Batch){
     if completed==u64::MAX{crate::host::fail(format_args!("heap feed fence device removed"));}
     let mut i=0;while i<t.flights.len(){
         if t.flights[i].0<=completed {
-            let (_,upload)=t.flights.swap_remove(i);
+            let (_,mut upload)=t.flights.swap_remove(i);
+            if let Some(slot)=upload.bounce.take(){crate::host::upq::give_back(slot);}
             if t.free.len()<4&&upload.capacity<=64<<20{t.free.push(upload);}
         }else{i+=1;}
     }
     let n=batch.len();
-    let pass=if batch.spans()>=16 && std::env::var_os("STIRLING_HEAP_SCATTER").is_none_or(|v|v!="0"){
+    static SCATTER_ON:OnceLock<bool>=OnceLock::new();
+    let pass=if batch.spans()>=16 && *SCATTER_ON.get_or_init(||std::env::var_os("STIRLING_HEAP_SCATTER").is_none_or(|v|v!="0")){
         scatter_pass(&host.device)
     }else{None};
     let header=if pass.is_some(){batch.spans().checked_mul(16).expect("heap feed headers")}else{0};
     let capacity=batch.capacity(header);
-    let upload=t.free.iter().enumerate().filter(|(_,u)|u.capacity>=capacity).min_by_key(|(_,u)|u.capacity).map(|(i,_)|i)
+    let mut upload=t.free.iter().enumerate().filter(|(_,u)|u.capacity>=capacity).min_by_key(|(_,u)|u.capacity).map(|(i,_)|i)
         .map(|i|t.free.swap_remove(i)).or_else(||Upload::new(host,capacity)).unwrap_or_else(||crate::host::fail(format_args!("heap feed staging allocation {capacity} bytes")));
     let copies=batch.pack(header,|at,bytes|unsafe{std::ptr::copy_nonoverlapping(bytes.as_ptr(),(upload.mapped+at) as *mut u8,bytes.len());});
     let plan=UploadPlan::new(&copies,pass.is_some());
     plan.headers(upload.mapped);
+    let written=plan.scatter.len()*16;
+    if written<header{unsafe{std::ptr::write_bytes((upload.mapped+written) as *mut u8,0,header-written);}}
+    let used=copies.iter().map(|&(_,src,len)|src+len).max().unwrap_or(0);
+    static COPY_QUEUE:OnceLock<bool>=OnceLock::new();
+    // Only independent staging data moves on COPY; actual guest-buffer
+    // writes remain at their ordered DIRECT position. Retain the bounce
+    // through the consumer fence, including fallback on pressure.
+    std::sync::atomic::fence(Ordering::SeqCst);
+    if upload.bar{BAR_BATCHES.fetch_add(1,Ordering::Relaxed);}
+    else if !plan.scatter.is_empty() && used>=256<<10 && *COPY_QUEUE.get_or_init(||std::env::var_os("STIRLING_HEAP_COPY_QUEUE").is_none_or(|v|v!="0")){
+        upload.bounce=unsafe{crate::host::upq::send(host,host.queue(),&upload.resource,used as u64)};
+        if upload.bounce.is_some(){COPY_QUEUE_BATCHES.fetch_add(1,Ordering::Relaxed);}
+    }
     // SAFETY: staging is exclusive; destinations are disjoint. Buffers
     // promote from COMMON for copy and decay at the ExecuteCommandLists cut.
     unsafe{
         upload.allocator.Reset().and_then(|()|upload.list.Reset(&upload.allocator,None)).unwrap_or_else(|e|crate::host::fail(format_args!("heap feed reset: {e}")));
-        let dispatches=record_uploads(&upload.list,&shadow.buffer,&upload.resource,&plan,pass);
+        let source=upload.bounce.as_ref().and_then(crate::host::upq::Slot::bounce).unwrap_or(&upload.resource);
+        let dispatches=record_uploads(&upload.list,&shadow.buffer,source,&plan,pass);
         DISPATCHES.fetch_add(dispatches,Ordering::Relaxed);
         NATIVE_COPIES.fetch_add(plan.native.len() as u64,Ordering::Relaxed);
         SCATTER_RANGES.fetch_add(plan.scatter.len() as u64,Ordering::Relaxed);
@@ -290,12 +319,20 @@ fn make_scatter(device:&ID3D12Device)->Option<ScatterPass>{
 }
 fn scatter_pass(device:&ID3D12Device)->Option<&'static ScatterPass>{
     static PASS:OnceLock<Option<ScatterPass>>=OnceLock::new();
-    PASS.get_or_init(||{
-        let made=make_scatter(device);
-        if made.is_some(){tracing::info!("producer-fed heap scatter uploads active");}
-        else{tracing::warn!("producer-fed heap scatter unavailable; retaining exact copies");}
-        made
-    }).as_ref()
+    static STARTED:AtomicBool=AtomicBool::new(false);
+    if let Some(made)=PASS.get(){return made.as_ref();}
+    if !STARTED.swap(true,Ordering::AcqRel){
+        let device=device.clone();
+        if std::thread::Builder::new().name("heap-scatter-pso".into()).spawn(move||{
+            PASS.get_or_init(||{
+                let made=make_scatter(&device);
+                if made.is_some(){tracing::info!("producer-fed heap scatter uploads active");}
+                else{tracing::warn!("producer-fed heap scatter unavailable; retaining exact copies");}
+                made
+            });
+        }).is_err(){let _=PASS.set(None);}
+    }
+    None
 }
 struct UploadPlan {native:Vec<(usize,usize,usize)>,scatter:Vec<[u32;4]>}
 impl UploadPlan {
