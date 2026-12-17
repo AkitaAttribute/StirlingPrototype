@@ -132,7 +132,14 @@ pub(crate) unsafe fn send(
     source: &ID3D12Resource,
     total: u64,
 ) -> Option<Slot> {
-    if total == 0 || total > 512 << 20 {
+    unsafe{send_many(host,drawing,&[(source,total,0)],total)}
+}
+/// Multiple immutable source pages share a single COPY list and fence.
+/// Destinations are non-overlapping extents in a private bounce allocation.
+pub(crate) unsafe fn send_many(
+    host:&Host,drawing:&ID3D12CommandQueue,sources:&[(&ID3D12Resource,u64,u64)],total:u64,
+)->Option<Slot>{
+    if total==0||total>512<<20||sources.is_empty()||sources.iter().any(|&(_,len,at)|len==0||at.checked_add(len).is_none_or(|end|end>total)){
         return None;
     }
     let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -172,7 +179,7 @@ pub(crate) unsafe fn send(
             let bounce = slot.bounce().unwrap();
             slot.allocator.Reset()?;
             slot.list.Reset(&slot.allocator, None)?;
-            { let _m = crate::marks::copy(&*slot.list, "ours: upload queue"); slot.list.CopyBufferRegion(bounce, 0, source, 0, total); }
+            { let _m = crate::marks::copy(&*slot.list, "ours: upload queue"); for &(source,len,at) in sources{slot.list.CopyBufferRegion(bounce,at,source,0,len);} }
             slot.list.Close()?;
             let list = slot.list.cast()?;
             q.queue.ExecuteCommandLists(&[Some(list)]);

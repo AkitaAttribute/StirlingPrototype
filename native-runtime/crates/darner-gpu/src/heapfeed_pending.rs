@@ -19,6 +19,11 @@ impl Pending {
     }
     pub fn replace(&mut self, at:usize,end:usize,source:usize) {
         assert!(at<end && source.checked_add(end-at).is_some_and(|e|e<=self.bytes.len()));
+        self.replace_external(at,end,source);
+    }
+    /// The source belongs to the caller's immutable mapped arena.
+    pub fn replace_external(&mut self, at:usize,end:usize,source:usize) {
+        assert!(at<end && source.checked_add(end-at).is_some());
         let previous=self.spans.range(..=at).next_back().and_then(|(&a,&s)|(s.end>at).then_some((a,s)));
         if let Some((a,s))=previous {
             self.spans.remove(&a);

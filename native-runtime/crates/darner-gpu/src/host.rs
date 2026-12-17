@@ -6984,7 +6984,7 @@ struct Handoff {
     /// The title's submission count its lists need in the graphics heap's
     /// twin (`crate::heap_twin::needed`; 0 without the twin).
     twin_needed: u64,
-    heap_feed: crate::heapfeed_pending::Batch,
+    heap_feed: crate::heapfeed::Batch,
 }
 
 // SAFETY: D3D12 objects are free-threaded; a handoff is touched by the
