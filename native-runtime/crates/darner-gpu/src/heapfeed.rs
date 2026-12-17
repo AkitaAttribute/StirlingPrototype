@@ -27,6 +27,7 @@ static SNAPSHOT_US:AtomicU64=AtomicU64::new(0);
 static SEND_US:AtomicU64=AtomicU64::new(0);
 static COPY_QUEUE_BATCHES:AtomicU64=AtomicU64::new(0);
 static BAR_BATCHES:AtomicU64=AtomicU64::new(0);
+static COPY_QUEUE_BYTES:AtomicU64=AtomicU64::new(0);
 static MAPPED_BYTES:AtomicU64=AtomicU64::new(0);
 static FALLBACK_BYTES:AtomicU64=AtomicU64::new(0);
 const SHARDS:usize=16;
@@ -55,7 +56,7 @@ const PAGE_SPARE:usize=32<<20;
 static PAGE_BYTES:AtomicU64=AtomicU64::new(0);
 static PAGES:Mutex<Vec<SnapshotPage>>=Mutex::new(Vec::new());
 struct SnapshotPage{
-    resource:ID3D12Resource, ptr:usize, capacity:usize, used:usize, bar:bool,
+    resource:ID3D12Resource, ptr:usize, capacity:usize, used:usize, bar:bool, write_combined:bool,
 }
 // SAFETY: a mapped resource has one producer journal owner until cut, then
 // one sender/flight owner. The mapping is never reused before its GPU fence.
@@ -71,7 +72,7 @@ impl SnapshotPage {
                 let mut p=free.swap_remove(i);p.used=0;return Some(p);
             }
         }
-        let cap=n.max(256<<10).checked_next_power_of_two()?;
+        let cap=n.max(64<<10).checked_next_power_of_two()?;
         PAGE_BYTES.fetch_update(Ordering::AcqRel,Ordering::Relaxed,|v|v.checked_add(cap as u64).filter(|&n|n<=PAGE_BUDGET)).ok()?;
         let made=(||{
             let host=crate::host::host_made()?;
@@ -80,8 +81,8 @@ impl SnapshotPage {
                 && host.video_memory().is_some_and(|v|v[0].saturating_sub(v[1])>=2<<30);
             let direct=if bar{host.mapped_card_buffer(cap as u64,false)}else{None};
             let bar=direct.is_some();
-            let (resource,ptr)=direct.or_else(||host.upload_buffer_maybe_wb(cap as u64,true).map(|(r,p,_)|(r,p)))?;
-            Some(Self{resource,ptr:ptr as usize,capacity:cap,used:0,bar})
+            let (resource,ptr,wb)=direct.map(|(r,p)|(r,p,false)).or_else(||host.upload_buffer_maybe_wb(cap as u64,true))?;
+            Some(Self{resource,ptr:ptr as usize,capacity:cap,used:0,bar,write_combined:!wb})
         })();
         if made.is_none(){PAGE_BYTES.fetch_sub(cap as u64,Ordering::Relaxed);}
         made
@@ -104,15 +105,16 @@ impl SnapshotPage {
 #[derive(Default)]
 struct LivePending{pending:Pending,pages:Vec<SnapshotPage>}
 impl LivePending{
-    fn reserve_mapped(&mut self,n:usize)->Option<(usize,*mut u8)>{
+    fn reserve_mapped(&mut self,n:usize)->Option<(usize,*mut u8,bool)>{
         static ON:OnceLock<bool>=OnceLock::new();
         if !*ON.get_or_init(||std::env::var_os("STIRLING_HEAP_DIRECT_STAGING").is_none_or(|v|v!="0")){return None;}
         if self.pages.last().is_none_or(|p|p.used.next_multiple_of(4).saturating_add(n)>p.capacity){
             self.pages.push(SnapshotPage::take(n)?);
         }
         let index=self.pages.len(); // zero is the CPU fallback arena
-        let (at,ptr)=self.pages.last_mut()?.reserve(n)?;
-        Some(((index<<PAGE_SHIFT)|at,ptr as *mut u8))
+        let page=self.pages.last_mut()?;
+        let (at,ptr)=page.reserve(n)?;
+        Some(((index<<PAGE_SHIFT)|at,ptr as *mut u8,page.write_combined))
     }
     fn compact_cpu(&mut self){
         if self.pending.bytes.len()<=16<<20{return;}
@@ -206,7 +208,7 @@ fn snapshot_piece(p:&mut LivePending,start:usize,a:usize,b:usize){
     let n=b-a;
     let empty=p.pending.is_empty();
     let source;
-    if let Some((index,dst))=p.reserve_mapped(n){
+    if let Some((index,dst,write_combined))=p.reserve_mapped(n){
         source=index;
         // The producer publishes the final bytes directly into fence-owned
         // staging. No intermediate CPU snapshot is read again by the sender.
@@ -217,6 +219,9 @@ fn snapshot_piece(p:&mut LivePending,start:usize,a:usize,b:usize){
                 crate::host::fail(format_args!("producer-fed heap unreadable at {a:#x}+{n:#x}"));
             }
         }
+        // WC/BAR stores must leave the producing core before the journal
+        // publishes them. A fence only on the sender's core cannot do this.
+        if write_combined{std::sync::atomic::fence(Ordering::SeqCst);}
         MAPPED_BYTES.fetch_add(n as u64,Ordering::Relaxed);
     }else{
         source=p.pending.bytes.len();
@@ -286,6 +291,7 @@ pub fn flipped(){
         native_copies=NATIVE_COPIES.swap(0,Ordering::Relaxed),cuts=CUTS.swap(0,Ordering::Relaxed),
         cut_us=SNAPSHOT_US.swap(0,Ordering::Relaxed),send_us=SEND_US.swap(0,Ordering::Relaxed),
         copy_queue_batches=COPY_QUEUE_BATCHES.swap(0,Ordering::Relaxed),bar_batches=BAR_BATCHES.swap(0,Ordering::Relaxed),
+        copy_queue_bytes=COPY_QUEUE_BYTES.swap(0,Ordering::Relaxed),
         mapped_producer_bytes=MAPPED_BYTES.swap(0,Ordering::Relaxed),cpu_fallback_bytes=FALLBACK_BYTES.swap(0,Ordering::Relaxed),mapped_retained_bytes=PAGE_BYTES.load(Ordering::Relaxed),"producer-fed graphics heap statistics");}
 }
 /// Taken under Host's ordered submission lock and retained by a split handoff.
@@ -380,16 +386,31 @@ pub(crate) fn send(host:&crate::host::Host,batch:Batch){
     // The first source is metadata/CPU fallback; all mapped producer pages
     // follow it. One private bounce, one COPY submission, one GPU handoff.
     let mut offsets=vec![0u64;plans.len()];
-    let mut total=(used as u64).next_multiple_of(4);
-    for (i,p) in upload.pages.iter().enumerate(){offsets[i+1]=total;total=total.saturating_add((p.used as u64).next_multiple_of(4));}
+    let mut total=(used as u64).next_multiple_of(256);
+    for (i,p) in upload.pages.iter().enumerate(){offsets[i+1]=total;total=total.saturating_add((p.used as u64).next_multiple_of(256));}
+    let mut joined=None;
     let all_bar=upload.bar&&upload.pages.iter().all(|p|p.bar);
     if all_bar{BAR_BATCHES.fetch_add(1,Ordering::Relaxed);}
-    else if scatter!=0 && total>=256<<10 && *COPY_QUEUE.get_or_init(||std::env::var_os("STIRLING_HEAP_COPY_QUEUE").is_none_or(|v|v!="0")){
+    else if scatter!=0 && (256<<10..=512<<20).contains(&total) && *COPY_QUEUE.get_or_init(||std::env::var_os("STIRLING_HEAP_COPY_QUEUE").is_none_or(|v|v!="0")){
+        // Rebase metadata into a single source address space before COPY.
+        // One scatter dispatch can consume every page of the private bounce.
+        let combined=UploadPlan::join(&plans,&offsets);
+        combined.headers_at(upload.mapped,0);
+        std::sync::atomic::fence(Ordering::SeqCst);
         let mut sources=Vec::with_capacity(plans.len());
         if used!=0{sources.push((&upload.resource,used as u64,0));}
         for (i,p) in upload.pages.iter().enumerate(){if p.used!=0{sources.push((&p.resource,p.used as u64,offsets[i+1]));}}
+        let actual_bytes=sources.iter().map(|&(_,n,_)|n).sum::<u64>();
         upload.bounce=unsafe{crate::host::upq::send_many(host,host.queue(),&sources,total)};
-        if upload.bounce.is_some(){COPY_QUEUE_BATCHES.fetch_add(1,Ordering::Relaxed);}
+        if upload.bounce.is_some(){
+            joined=Some(combined);
+            COPY_QUEUE_BATCHES.fetch_add(1,Ordering::Relaxed);
+            COPY_QUEUE_BYTES.fetch_add(actual_bytes,Ordering::Relaxed);
+        }else{
+            // No submission happened; restore page-relative metadata.
+            let mut at=0;
+            for p in &plans{p.headers_at(upload.mapped,at);at+=p.scatter.len()*16;}
+        }
     }
     // SAFETY: staging is exclusive; destinations are disjoint. Buffers
     // promote from COMMON for copy and decay at the ExecuteCommandLists cut.
@@ -398,9 +419,10 @@ pub(crate) fn send(host:&crate::host::Host,batch:Batch){
         let bounce=upload.bounce.as_ref().and_then(crate::host::upq::Slot::bounce);
         let header_source=bounce.unwrap_or(&upload.resource);
         let mut groups=Vec::with_capacity(plans.len());
-        groups.push((header_source,0u64,&plans[0]));
-        for (i,page) in upload.pages.iter().enumerate(){
-            groups.push((bounce.unwrap_or(&page.resource),if bounce.is_some(){offsets[i+1]}else{0},&plans[i+1]));
+        if let Some(plan)=joined.as_ref(){groups.push((header_source,0u64,plan));}
+        else{
+            groups.push((header_source,0u64,&plans[0]));
+            for (i,page) in upload.pages.iter().enumerate(){groups.push((&page.resource,0,&plans[i+1]));}
         }
         let dispatches=record_many(&upload.list,&shadow.buffer,header_source,&groups,pass);
         DISPATCHES.fetch_add(dispatches,Ordering::Relaxed);
@@ -419,6 +441,7 @@ pub(crate) fn send(host:&crate::host::Host,batch:Batch){
         upload.list.Close().unwrap_or_else(|e|crate::host::fail(format_args!("heap feed close: {e}")));
         let list:ID3D12CommandList=upload.list.cast().unwrap_or_else(|e|crate::host::fail(format_args!("heap feed list: {e}")));
         std::sync::atomic::fence(Ordering::SeqCst);
+        crate::host::before_send(host.queue());
         host.queue().ExecuteCommandLists(&[Some(list)]);
         t.next+=1;
         let value=t.next;
@@ -468,6 +491,19 @@ impl UploadPlan {
             else{p.native.push((dst,src,n));}
         }
         p
+    }
+    fn join(plans:&[Self],offsets:&[u64])->Self{
+        let mut joined=Self{native:Vec::new(),scatter:Vec::new()};
+        assert_eq!(plans.len(),offsets.len());
+        for (p,&base) in plans.iter().zip(offsets){
+            let base=usize::try_from(base).expect("bounce offset");
+            for &(dst,src,n) in &p.native{merge_range(&mut joined.native,dst,base+src,n);}
+            for &r in &p.scatter{
+                let src=u32::try_from(base+r[1] as usize).expect("bounce scatter offset");
+                joined.scatter.push([r[0],src,r[2],0]);
+            }
+        }
+        joined
     }
     fn headers_at(&self,mapped:usize,offset:usize){
         // The reserved header area has at least one record per source span.
@@ -637,6 +673,14 @@ mod tests{
         let got=rig.fetch(&gpu,0,64).unwrap();
         let mut expected=[0x40;64];expected[..8].fill(1);expected[16..24].fill(2);expected[33..36].fill(1);
         assert_eq!(got,expected);
+    }
+    #[test]
+    fn bulk_join_rebases_every_record_without_merging_unannounced_gaps(){
+        let a=UploadPlan::new(&[(0,0,4),(5,4,3)],true);
+        let b=UploadPlan::new(&[(12,4,8),(24,12,1)],true);
+        let joined=UploadPlan::join(&[a,b],&[0,256]);
+        assert_eq!(joined.scatter,vec![[0,0,4,0],[12,260,8,0]]);
+        assert_eq!(joined.native,vec![(5,4,3),(24,268,1)]);
     }
     #[test]fn clips_to_registered_graphics_heap(){
         assert_eq!(clip(90,20,(100,200)),Some((100,10)));assert_eq!(clip(190,20,(100,200)),Some((190,10)));
