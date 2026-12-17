@@ -9820,7 +9820,8 @@ impl Shadow {
         if let Some(cert) = proof
             && cert.current(from, to, mapping)
             && !self.has_pending.load(Ordering::Acquire)
-            && crate::watch::changes() == mapping {
+            && crate::watch::changes() == mapping
+            && crate::heap_hooks::watch_quiet() {
             certificates::hit();
             return true;
         }

@@ -6754,26 +6754,34 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let hash_started = std::time::Instant::now();
             let mapping=crate::watch::changes();
+            let virtual_table=self.stirling_virtual_allowed;
+            let shadow_gen=if virtual_table{crate::shadow::changes()}else{0};
+            let cached=self.stirling_local_tables.memo_hit(table,n,mapping,shadow_gen,virtual_table)
+                .filter(|&id|self.fresh_tables.contains_key(&(table,n,id)));
+            crate::stirling_changes::LocalTables::memo_result(cached.is_some());
             let mut words=self.stirling_local_tables.take_words();
-            words.extend((0..n).map(|k|{
-                let at=table+u64::from(k)*32;
-                unsafe{(at as *const [u32;3]).read_unaligned()}
-            }));
-            let virtual_table = self.stirling_virtual_allowed;
-            let shadow_gen = crate::shadow::changes();
-            // Only virtual tables include generation sentinels. Nonvirtual
-            // tables retain their original words for cross-list sharing.
-            if virtual_table {
-                // Distinct mappings and backing generations never reuse old
-                // physical slots, including when the guest record is unchanged.
-                words.push([0x56544231, mapping as u32, (mapping >> 32) as u32]);
-                words.push([0x53484431, shadow_gen as u32, (shadow_gen >> 32) as u32]);
-            }
-            let key=(table,n,self.stirling_local_tables.identity(&words));
+            let id=if let Some(id)=cached{id}else{
+                let proof=self.stirling_local_tables.memo_begin(table,n,mapping);
+                words.extend((0..n).map(|k|{
+                    let at=table+u64::from(k)*32;
+                    unsafe{(at as *const [u32;3]).read_unaligned()}
+                }));
+                // Only virtual tables include generation sentinels.
+                if virtual_table {
+                    words.push([0x56544231, mapping as u32, (mapping >> 32) as u32]);
+                    words.push([0x53484431, shadow_gen as u32, (shadow_gen >> 32) as u32]);
+                }
+                let id=self.stirling_local_tables.identity(&words);
+                if let Some(version)=proof{
+                    self.stirling_local_tables.memo_publish(table,n,mapping,shadow_gen,virtual_table,id,version);
+                }
+                id
+            };
+            let key=(table,n,id);
             #[cfg(feature = "diagnostics")]
             {
                 crate::copystat::add(crate::copystat::C::HashNs, hash_started.elapsed().as_nanos() as u64);
-                crate::copystat::add(crate::copystat::C::HashRecords, u64::from(n));
+                crate::copystat::add(crate::copystat::C::HashRecords, if cached.is_some(){0}else{u64::from(n)});
             }
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = ReadyReader {

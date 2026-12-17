@@ -615,11 +615,20 @@ pub(crate) fn views_gone(at: usize, len: usize) {
 /// it was last told: before any answer it gives about title memory
 /// (`crate::watch`), so that a host copy of the buffer the heap shares
 /// memory with takes them again.
+static WATCH_DRAINS:AtomicUsize=AtomicUsize::new(0);
+/// A certificate must not race a consumer that already cleared ANY but
+/// has not yet published the invalidations from its marked blocks.
+pub(crate) fn watch_quiet()->bool{
+    !HOOKED.load(Acquire) || (WATCH_DRAINS.load(Acquire)==0 && CELLS.any.load(Acquire)==0 && WATCH_DRAINS.load(Acquire)==0)
+}
 #[inline]
 pub(crate) fn tell_watch() {
-    if !HOOKED.load(Relaxed) || CELLS.any.load(Relaxed) == 0 || CELLS.any.swap(0, AcqRel) == 0 {
-        return;
-    }
+    if !HOOKED.load(Relaxed) || CELLS.any.load(Relaxed) == 0 {return;}
+    struct Drain;
+    impl Drop for Drain {fn drop(&mut self){WATCH_DRAINS.fetch_sub(1,Release);}}
+    WATCH_DRAINS.fetch_add(1,AcqRel);
+    let _draining=Drain;
+    if CELLS.any.swap(0, AcqRel) == 0 {return;}
     let (base, len) = heap();
     let told = CELLS.told.load(Acquire);
     if len == 0 || told.is_null() {
