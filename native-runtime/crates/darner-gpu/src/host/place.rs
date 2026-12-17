@@ -283,6 +283,10 @@ impl Placed {
     /// the bytes if it took them (always if `keep`), and whether title memory
     /// holds them.
     pub(super) fn prepare(&self, free: bool, keep: bool) -> Option<(Vec<u8>, bool)> {
+        if self.shadow.is_fed() || crate::heapfeed::peek(self.src as u64,self.len as u64).is_some(){
+            if let Some(to)=self.from{copy_mapped(to as *mut u8,self.src as *const u8,self.len,false);}
+            return None;
+        }
         if !free && self.from.is_none() && !keep {
             return None;
         }
@@ -462,7 +466,7 @@ unsafe fn wait_for_all(host: &Host, list: &HostList) {
 /// The host copy of `[src, src + len)` if shaders write it: what it holds at
 /// a place in a list is not what title memory holds at submission.
 fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
-    crate::shadow::peek(src as u64, len as u64).filter(|s| owned(s.written(), s.in_place(), s.stores_kept(), by_address_sources()))
+    crate::heapfeed::holding(src as u64,len as u64).or_else(||crate::shadow::peek(src as u64, len as u64).filter(|s| owned(s.written(), s.in_place(), s.stores_kept(), by_address_sources())))
 }
 
 /// `DARNER_BVH_SIZE_COPY=1` (off unless asked for): a source that shaders
@@ -523,16 +527,14 @@ impl HostList {
     /// Copies `len` bytes of title memory at `src` to `dst`, at this place of
     /// the list (see the file). `false` if it is to be done at submission.
     pub(crate) fn place_copy(&self, dst: usize, src: usize, len: usize) -> bool {
-        if !on() {
-            return false;
-        }
-        let Some(host) = host() else {
-            return false;
-        };
-        let Some(to) = crate::shadow::peek(dst as u64, len as u64).filter(|s| !s.in_place()) else {
+        let fed_to=crate::heapfeed::holding(dst as u64,len as u64);
+        let fed_from=crate::heapfeed::holding(src as u64,len as u64);
+        if !on() && fed_to.is_none() && fed_from.is_none() {return false;}
+        let Some(host) = host() else {return false;};
+        let Some(to) = fed_to.or_else(||crate::shadow::peek(dst as u64, len as u64).filter(|s| !s.in_place())) else {
             return false;
         };
-        let own = shaders_own(src, len);
+        let own = fed_from.or_else(||shaders_own(src, len));
         let scratch = match &own {
             Some(_) => None,
             None if len <= MOST => match self.scratch_at(len as u64) {
@@ -714,7 +716,7 @@ impl HostList {
                 }
                 if *p_dst <= src && end <= *p_end {
                     let (start, shadow_len) = shadow.span();
-                    if !shadow.in_place() && (src as u64) >= start && (end as u64) <= start + shadow_len {
+                    if (!shadow.in_place()||shadow.is_fed()) && (src as u64) >= start && (end as u64) <= start + shadow_len {
                         matched = Some(shadow.clone());
                     }
                 }
@@ -792,9 +794,7 @@ impl HostList {
     /// copies) that holds what shaders wrote there, at this place of the list.
     /// `None` where shaders do not write it.
     pub(crate) fn place_source(&self, src: usize, len: usize) -> Option<ID3D12Resource> {
-        if !on() {
-            return None;
-        }
+        if !on() && crate::heapfeed::peek(src as u64,len as u64).is_none() {return None;}
         let host = host()?;
         let from = shaders_own(src, len)?;
         let between = self.between(host, len as u64)?;

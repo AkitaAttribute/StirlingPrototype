@@ -67,6 +67,9 @@ struct ShadowPlacement {
 
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
+    /// The shared producer-fed graphics buffer is not an ordinary placed mirror.
+    fed: bool,
+    fed_aliases: Mutex<Vec<(u64,ID3D12Resource)>>,
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
     /// each, that what shaders wrote was put into since a refresh last looked
     /// at them ([`Shadow::take_landed`]); empty until then.
@@ -8142,7 +8145,7 @@ impl Shadow {
     /// (`self.buffer`'s own VA; in-place copies include their window offset).
     #[inline]
     pub(crate) fn buffer_gpu(&self) -> u64 {
-        debug_assert!(self.place.is_none(), "buffer_gpu on an in-place copy");
+        debug_assert!(self.place.is_none()||self.fed, "buffer_gpu on an in-place copy");
         self.gpu
     }
 
@@ -8216,7 +8219,33 @@ impl Shadow {
     /// copy machinery skips it. Direct backing shares the title's bytes;
     /// the twin is refreshed separately by `crate::heap_twin`.
     pub(crate) fn fed(placed:crate::inplace::Placed,start:u64,len:u64)->Arc<Shadow>{
-        Arc::new(Self::placed(placed,start,len,false))
+        crate::inplace::counted(false,len);
+        let mut shadow=Self::placed(placed,start,len,false);
+        shadow.fed=true;
+        Arc::new(shadow)
+    }
+    pub(crate) fn is_fed(&self)->bool{self.fed}
+
+    /// A typed view needs an integral element offset. Use another placement
+    /// in the same GPU heap, not a stale CPU mirror of GPU-written bytes.
+    /// The 64-KiB placement stride changes the element grid (e.g. 12-byte
+    /// elements have three grids), as in VODKA's on_element().
+    pub(crate) fn fed_element(&self,address:u64,element:u64)->Option<(ID3D12Resource,u64,u64)>{
+        if !self.fed||element==0{return None;}
+        let offset=address.checked_sub(self.start)?;
+        if offset>=self.len{return None;}
+        if offset.is_multiple_of(element){return Some((self.buffer.clone(),offset,self.len));}
+        let line=1u64<<16;
+        let from=(1..element.min(256)).map(|k|k*line).find(|&a|a<=offset&&(offset-a).is_multiple_of(element))?;
+        let width=self.len.checked_sub(from)?;
+        let place=self.place.as_ref()?;
+        let mut aliases=self.fed_aliases.lock().unwrap_or_else(|e|e.into_inner());
+        if let Some((_,buffer))=aliases.iter().find(|(a,_)|*a==from){return Some((buffer.clone(),offset-from,width));}
+        let host=crate::host::host_made()?;
+        let buffer=crate::heap_twin::place_plain(&host.device,&place._heap,from,width).ok()?;
+        aliases.push((from,buffer.clone()));
+        tracing::info!(from,element,"producer-fed graphics heap element alias");
+        Some((buffer,offset-from,width))
     }
 
     fn placed(placed: crate::inplace::Placed, start: u64, len: u64, window: bool) -> Shadow {
@@ -8258,7 +8287,7 @@ impl Shadow {
     fn refresh_as(self: &Arc<Self>, list: &HostList, address: u64, len: u64, read: Option<crate::winreads::Kind>) {
         // Placed in the graphics heap's twin (`crate::heap_twin`): brought up
         // to date before each submission, whole.
-        if self.place.is_some() && (crate::heap_twin::contains(self.start, self.len) || crate::heapfeed::peek(self.start,self.len).is_some_and(|fed|Arc::ptr_eq(&fed,self))) {
+        if self.fed || (self.place.is_some() && crate::heap_twin::contains(self.start, self.len)) {
             return;
         }
         let len = len.min(self.start + self.len - address);
@@ -8368,6 +8397,8 @@ impl Shadow {
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
         Shadow {
+            fed:false,
+            fed_aliases:Mutex::default(),
             landings: Mutex::default(),
             landing: Default::default(),
             width: Default::default(),
@@ -8602,6 +8633,11 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        if self.fed {
+            self.mark_written();
+            list.note_batch_write(address,len.min(self.left(address)));
+            return;
+        }
         // A slot made before a longer window took the place of this one's
         // window may be what the shaders write through.
         self.forward(address, len, |before, address, len| before.gpu_writes(list, address, len));

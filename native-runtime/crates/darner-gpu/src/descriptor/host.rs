@@ -7969,6 +7969,11 @@ fn buffer_srv(
         let view = viewstart::Geometry { offset, first: own.FirstElement, count: own.NumElements, stride: kind.0, width: shadow.width() };
         viewstart::window(view, false, bias.is_some(), true)
     }).flatten();
+    if shadow.is_fed() && shifted.is_none() && unit!=0 && !offset.is_multiple_of(unit)
+        && let Some((alias,at_offset,width))=shadow.fed_element(address,unit)
+    {
+        return buffer_srv_on(&alias,at_offset,width,desc,at,twin,bias);
+    }
     let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind, shifted.is_some());
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
@@ -8124,7 +8129,8 @@ fn buffer_uav(
         };
         viewstart::window(view, true, bias.is_some(), writable)
     }).flatten();
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind, shifted.is_some());
+    let alias=if shadow.is_fed()&&shifted.is_none()&&unit!=0&&!shadow.offset(address).is_multiple_of(unit){shadow.fed_element(address,unit)}else{None};
+    let home = if alias.is_some(){shadow.clone()}else{view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind, shifted.is_some())};
     let mut address = address;
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
@@ -8132,7 +8138,8 @@ fn buffer_uav(
         own.FirstElement = 0;
     }
     // SAFETY: a live buffer.
-    let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
+    let resource=alias.as_ref().map_or(&shadow.buffer,|(buffer,_,_)|buffer);
+    let flags = unsafe { resource.GetDesc() }.Flags;
     if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
         once!("unordered access to a buffer whose host copy shaders cannot write");
         return None;
@@ -8146,7 +8153,7 @@ fn buffer_uav(
     } else {
         crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
     };
-    let offset = shadow.offset(address);
+    let offset = alias.as_ref().map_or_else(||shadow.offset(address),|(_,offset,_)|*offset);
     // A structured view as a raw view of the same bytes (see `raw_window`).
     let window = shifted.map(|(first, count, _)| (first, count)).or_else(|| (desc.Format == DXGI_FORMAT_UNKNOWN)
         .then(|| raw_window(offset, buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride))
@@ -8172,7 +8179,7 @@ fn buffer_uav(
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
     }
     // SAFETY: a live buffer.
-    let width = unsafe { shadow.buffer.GetDesc() }.Width;
+    let width = unsafe { resource.GetDesc() }.Width;
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width, true) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         once!(
@@ -8190,7 +8197,7 @@ fn buffer_uav(
     // SAFETY: a live buffer and a slot of our heap.
     crate::copystat::create(|| unsafe {
         host.device
-            .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
+            .CreateUnorderedAccessView(resource, None::<&ID3D12Resource>, Some(&desc), at)
     });
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
@@ -8206,8 +8213,8 @@ fn buffer_uav(
             // SAFETY: a live buffer and a slot of our heap.
             let start = crate::copystat::create(|| unsafe {
                 host.device
-                    .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
-                shadow.buffer.GetGPUVirtualAddress() + first * 4
+                    .CreateUnorderedAccessView(resource, None::<&ID3D12Resource>, Some(&desc), twin);
+                resource.GetGPUVirtualAddress() + first * 4
             });
             if by > 0 && !(beside(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -8220,7 +8227,7 @@ fn buffer_uav(
     if let (Some(out), Some((_, _, remainder))) = (bias, shifted) {
         *out = remainder;
     }
-    Some(Some(shadow.buffer.clone()))
+    Some(Some(resource.clone()))
 }
 
 /// Whether the host can make a shader (or unordered access) view of
