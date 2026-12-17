@@ -10,21 +10,22 @@ pub(crate) fn on()->bool{
     *ON.get_or_init(||std::env::var_os("STIRLING_CAUSAL_LOG").is_none_or(|v|v!="0"))
 }
 pub(crate) fn now()->Option<Instant>{on().then(Instant::now)}
-pub(crate) fn sampled()->Option<Instant>{
+pub(crate) fn sampled(piece:bool)->Option<Instant>{
     if !on(){return None;}
-    thread_local!{static N:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};}
-    N.with(|n|{let v=n.get().wrapping_add(1);n.set(v);(v%64==1).then(Instant::now)})
+    // Separate streams: nested piece calls must not bias the gate sample.
+    thread_local!{static N:std::cell::Cell<[u32;2]>=const{std::cell::Cell::new([0;2])};}
+    N.with(|n|{let mut v=n.get();let i=usize::from(piece);v[i]=v[i].wrapping_add(1);n.set(v);(v[i]%64==1).then(Instant::now)})
 }
 #[repr(usize)]
 #[derive(Clone,Copy)]
 pub(crate) enum C{
-    ProducerSamples, ProducerGateNs, ProducerShardNs, ProducerCopyNs, ProducerJournalNs, ProducerFenceNs,
+    ProducerSamples, ProducerGateSamples, ProducerShardSamples, ProducerGateNs, ProducerShardNs, ProducerCopyNs, ProducerJournalNs, ProducerFenceNs,
     CutGateNs, CutEmpty, SenderLockNs, SenderBackpressureNs, SenderBackpressureCount,
     SenderRetireNs, SenderAllocNs, SenderPackNs, SenderCopyHandoffNs, SenderRecordNs, SenderExecuteNs,
-    PagesNew, PagesReuse, PagesRefused, PagesBytes, CopyLockNs, CopyAllocNs, CopyRecordNs, CopyExecuteNs,
+    PagesNew, PagesReuse, PagesRefused, PagesBytes, PageAllocateNs, CopyLockNs, CopyAllocNs, CopyRecordNs, CopyExecuteNs,
     CopyWaitApiNs, CopyCpuFallbackNs, CopyPendingAtWait, CopyQueueDepthMax, CopyCommands, CopyBytes,
     DirectSamples, DirectNativeNs, DirectScatterNs, DirectAliasNs, DirectTotalNs, DirectRetireAgeNs,
-    CopySamples, CopyGpuNs, CopyRetireAgeNs, QueryUnavailable, QueryInvalid,
+    CopySamples, CopyGpuNs, CopyRetireAgeNs, ProducerCopySamples, ProducerCopyGpuNs, ProducerCopyCommands, ProducerCopyBytes, QueryUnavailable, QueryInvalid,
     FedReadbacks, FedReadbackBytes, FedInternalCopies, FedInternalBytes, FedIncomingCopies, FedIncomingBytes,
     FedOutgoingCopies, FedOutgoingBytes, GlobalCopyBarriers, FedAliasBarriers, Count
 }
@@ -48,6 +49,15 @@ unsafe impl Send for GpuTimes{}
 impl GpuTimes{
     pub(crate) fn new(device:&ID3D12Device,queue:&ID3D12CommandQueue,copy:bool)->Option<Self>{
         if !on(){return None;}
+        if copy{
+            static SUPPORTED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+            if !*SUPPORTED.get_or_init(||{
+                let mut options=D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+                let supported=unsafe{device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3,(&raw mut options).cast(),std::mem::size_of_val(&options)as u32)}.is_ok()&&options.CopyQueueTimestampQueriesSupported.as_bool();
+                if !supported{tracing::info!(target:"stirling::causal_gpu","COPY timestamp queries unsupported on this device");}
+                supported
+            }){add(C::QueryUnavailable,1);return None;}
+        }
         let count=if copy{2}else{4};
         let made=(||unsafe{
             let frequency=queue.GetTimestampFrequency().ok()?;
@@ -73,16 +83,49 @@ impl GpuTimes{
         unsafe{list.ResolveQueryData(&self.heap,D3D12_QUERY_TYPE_TIMESTAMP,0,self.count,&self.back,0);}
         self.submitted=Some(Instant::now());
     }
-    pub(crate) fn retire(&mut self){
-        let Some(t)=self.submitted.take()else{return;};
-        let v:Vec<u64>=(0..self.count as usize).map(|i|unsafe{std::ptr::read_volatile((self.mapped as *const u64).add(i))}).collect();
-        if v[0]==0||v.windows(2).any(|a|a[1]<a[0]){add(C::QueryInvalid,1);return;}
-        let ns=|a:usize,b:usize|((u128::from(v[b]-v[a])*1_000_000_000)/u128::from(self.frequency)).min(u64::MAX as u128)as u64;
+    pub(crate) fn retire(&mut self)->Option<u64>{
+        let t=self.submitted.take()?;
+        let mut ticks=[0u64;4];
+        for (i,v) in ticks[..self.count as usize].iter_mut().enumerate(){*v=unsafe{std::ptr::read_volatile((self.mapped as *const u64).add(i))};}
+        let v=&ticks[..self.count as usize];
+        if v[0]==0||v.windows(2).any(|a|a[1]<a[0]){add(C::QueryInvalid,1);return None;}
+        let ns=|a:usize,b:usize|ticks_ns(v[b]-v[a],self.frequency);
         if self.count==2{
             add(C::CopySamples,1);add(C::CopyGpuNs,ns(0,1));elapsed(C::CopyRetireAgeNs,Some(t));
         }else{
             add(C::DirectSamples,1);add(C::DirectNativeNs,ns(0,1));add(C::DirectScatterNs,ns(1,2));
             add(C::DirectAliasNs,ns(2,3));add(C::DirectTotalNs,ns(0,3));elapsed(C::DirectRetireAgeNs,Some(t));
+        }
+        Some(ns(0,v.len()-1))
+    }
+}
+fn ticks_ns(ticks:u64,frequency:u64)->u64{
+    ((u128::from(ticks)*1_000_000_000)/u128::from(frequency)).min(u64::MAX as u128)as u64
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn timestamps_use_queue_frequency_without_overflow(){
+        assert_eq!(ticks_ns(1000,1_000_000),1_000_000);
+        assert_eq!(ticks_ns(1,100_000_000),10);
+        assert_eq!(ticks_ns(u64::MAX,1),u64::MAX);
+    }
+    #[test]fn real_direct_timestamps_resolve_after_existing_fence(){
+        use windows::core::Interface;
+        let _turn=crate::indirect::tests::warp_turn();
+        let device=crate::inplace::tests::warp().expect("WARP device");
+        unsafe{
+            let queue:ID3D12CommandQueue=device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC{Type:D3D12_COMMAND_LIST_TYPE_DIRECT,..Default::default()}).unwrap();
+            let allocator:ID3D12CommandAllocator=device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list:ID3D12GraphicsCommandList=device.CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,&allocator,None).unwrap();
+            let mut meter=GpuTimes::new(&device,&queue,false).expect("DIRECT timestamp support");
+            for index in 0..4{meter.mark(&list,index);}
+            meter.resolve(&list);list.Close().unwrap();
+            let native:ID3D12CommandList=list.cast().unwrap();
+            let fence:ID3D12Fence=device.CreateFence(0,D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.ExecuteCommandLists(&[Some(native)]);queue.Signal(&fence,1).unwrap();
+            fence.SetEventOnCompletion(1,Default::default()).unwrap();
+            assert!(meter.retire().is_some());assert!(meter.retire().is_none());
         }
     }
 }
@@ -95,15 +138,15 @@ pub(crate) fn line(frames:f64){
     let b:[u64;SOURCES]=std::array::from_fn(|i|BYTES[i].swap(0,Relaxed));
     let present=crate::queue::presented();
     tracing::info!(target:"stirling::causal_producer",present,frames,source_order="writeback,flip,transient_retired,transient_release,transient_kick,material,record_pool,instance_lists,layer",
-        events=?e,bytes=?b,sample_every=64,samples=c(C::ProducerSamples),
+        events=?e,bytes=?b,sample_every=64,piece_samples=c(C::ProducerSamples),gate_samples=c(C::ProducerGateSamples),shard_samples=c(C::ProducerShardSamples),
         sampled_gate_ms=ms(C::ProducerGateNs),sampled_shard_ms=ms(C::ProducerShardNs),sampled_copy_ms=ms(C::ProducerCopyNs),sampled_journal_ms=ms(C::ProducerJournalNs),sampled_wc_fence_ms=ms(C::ProducerFenceNs),
-        pages_new=c(C::PagesNew),pages_reused=c(C::PagesReuse),pages_refused=c(C::PagesRefused),allocated_bytes=c(C::PagesBytes),"producer costs by source and sampled stage");
+        pages_new=c(C::PagesNew),pages_reused=c(C::PagesReuse),pages_refused=c(C::PagesRefused),allocated_bytes=c(C::PagesBytes),page_allocate_ms=ms(C::PageAllocateNs),"producer costs by source and sampled stage");
     tracing::info!(target:"stirling::causal_sender",present,frames,cut_gate_ms=ms(C::CutGateNs),empty_cuts=c(C::CutEmpty),
         lock_ms=ms(C::SenderLockNs),backpressure_ms=ms(C::SenderBackpressureNs),backpressure_waits=c(C::SenderBackpressureCount),retirement_ms=ms(C::SenderRetireNs),
         allocation_ms=ms(C::SenderAllocNs),packing_ms=ms(C::SenderPackNs),copy_handoff_ms=ms(C::SenderCopyHandoffNs),record_ms=ms(C::SenderRecordNs),execute_ms=ms(C::SenderExecuteNs),"ordered heap sender CPU stage totals");
     tracing::info!(target:"stirling::causal_gpu",present,frames,direct_retired=c(C::DirectSamples),direct_native_ms=ms(C::DirectNativeNs),direct_scatter_and_transition_ms=ms(C::DirectScatterNs),direct_alias_ms=ms(C::DirectAliasNs),direct_total_ms=ms(C::DirectTotalNs),direct_retirement_age_ms=ms(C::DirectRetireAgeNs),
-        copy_retired=c(C::CopySamples),copy_gpu_ms=ms(C::CopyGpuNs),copy_retirement_age_ms=ms(C::CopyRetireAgeNs),query_unavailable=c(C::QueryUnavailable),query_invalid=c(C::QueryInvalid),"fence-retired GPU intervals; totals may overlap or belong to earlier frames");
-    tracing::info!(target:"stirling::causal_copy_queue",present,frames,lock_ms=ms(C::CopyLockNs),allocation_ms=ms(C::CopyAllocNs),record_ms=ms(C::CopyRecordNs),execute_ms=ms(C::CopyExecuteNs),wait_api_ms=ms(C::CopyWaitApiNs),cpu_fallback_wait_ms=ms(C::CopyCpuFallbackNs),pending_at_wait=c(C::CopyPendingAtWait),max_fence_backlog=c(C::CopyQueueDepthMax),commands=c(C::CopyCommands),bytes=c(C::CopyBytes),"COPY handoffs; wait API time is not GPU stall time");
+        copy_retired=c(C::CopySamples),copy_gpu_ms=ms(C::CopyGpuNs),producer_copy_retired=c(C::ProducerCopySamples),producer_copy_gpu_ms=ms(C::ProducerCopyGpuNs),copy_retirement_age_ms=ms(C::CopyRetireAgeNs),query_unavailable=c(C::QueryUnavailable),query_invalid=c(C::QueryInvalid),"fence-retired GPU intervals; totals may overlap or belong to earlier frames");
+    tracing::info!(target:"stirling::causal_copy_queue",present,frames,lock_ms=ms(C::CopyLockNs),allocation_ms=ms(C::CopyAllocNs),record_ms=ms(C::CopyRecordNs),execute_ms=ms(C::CopyExecuteNs),wait_api_ms=ms(C::CopyWaitApiNs),cpu_fallback_wait_ms=ms(C::CopyCpuFallbackNs),pending_at_wait=c(C::CopyPendingAtWait),max_fence_backlog=c(C::CopyQueueDepthMax),commands=c(C::CopyCommands),bytes=c(C::CopyBytes),producer_commands=c(C::ProducerCopyCommands),producer_bytes=c(C::ProducerCopyBytes),"COPY handoffs; wait API time is not GPU stall time");
     tracing::info!(target:"stirling::causal_guest_copy",present,frames,readbacks=c(C::FedReadbacks),readback_bytes=c(C::FedReadbackBytes),internal=c(C::FedInternalCopies),internal_bytes=c(C::FedInternalBytes),
         incoming=c(C::FedIncomingCopies),incoming_bytes=c(C::FedIncomingBytes),outgoing=c(C::FedOutgoingCopies),outgoing_bytes=c(C::FedOutgoingBytes),global_copy_barriers=c(C::GlobalCopyBarriers),heap_alias_barriers=c(C::FedAliasBarriers),"guest copies and broad synchronization counts");
 }

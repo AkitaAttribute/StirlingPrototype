@@ -73,6 +73,7 @@ pub(crate) struct Slot {
     list: ID3D12GraphicsCommandList,
     bounce: Option<(ID3D12Resource, u64)>,
     timing:Option<diag::GpuTimes>,
+    producer:bool,
 }
 
 impl Slot {
@@ -134,13 +135,16 @@ pub(crate) unsafe fn send(
     source: &ID3D12Resource,
     total: u64,
 ) -> Option<Slot> {
-    unsafe{send_many(host,drawing,&[(source,total,0)],total)}
+    unsafe{send_inner(host,drawing,&[(source,total,0)],total,false)}
 }
 /// Multiple immutable source pages share a single COPY list and fence.
 /// Destinations are non-overlapping extents in a private bounce allocation.
 pub(crate) unsafe fn send_many(
     host:&Host,drawing:&ID3D12CommandQueue,sources:&[(&ID3D12Resource,u64,u64)],total:u64,
 )->Option<Slot>{
+    unsafe{send_inner(host,drawing,sources,total,true)}
+}
+unsafe fn send_inner(host:&Host,drawing:&ID3D12CommandQueue,sources:&[(&ID3D12Resource,u64,u64)],total:u64,producer:bool)->Option<Slot>{
     if total==0||total>512<<20||sources.is_empty()||sources.iter().any(|&(_,len,at)|len==0||at.checked_add(len).is_none_or(|end|end>total)){
         return None;
     }
@@ -165,9 +169,11 @@ pub(crate) unsafe fn send_many(
                         list,
                         bounce: None,
                         timing:diag::GpuTimes::new(&host.device,&q.queue,true),
+                        producer,
                     }
                 }
             };
+            slot.producer=producer;
             if slot.bounce.as_ref().is_none_or(|b| b.1 < total) {
                 slot.bounce = None;
                 let size = bounce_size(total);
@@ -201,7 +207,9 @@ pub(crate) unsafe fn send_many(
                 fail(format_args!("upload copy queue signal failed ({e})"));
             }
             diag::elapsed(C::CopyExecuteNs,phase);
-            diag::add(C::CopyCommands,sources.len() as u64);diag::add(C::CopyBytes,sources.iter().map(|&(_,n,_)|n).sum());
+            let bytes=sources.iter().map(|&(_,n,_)|n).sum();
+            diag::add(C::CopyCommands,sources.len() as u64);diag::add(C::CopyBytes,bytes);
+            if producer{diag::add(C::ProducerCopyCommands,sources.len()as u64);diag::add(C::ProducerCopyBytes,bytes);}
             if diag::on(){let completed=q.fence.GetCompletedValue();if completed<q.sent{diag::add(C::CopyPendingAtWait,1);diag::max(C::CopyQueueDepthMax,q.sent-completed);}}
             let phase=diag::now();
             let wait=drawing.Wait(&q.fence,q.sent);
@@ -230,7 +238,7 @@ pub(crate) unsafe fn send_many(
 
 /// Called only after the plan's DIRECT fence, which follows the COPY fence.
 pub(crate) fn give_back(mut slot: Slot) {
-    if let Some(m)=slot.timing.as_mut(){m.retire();}
+    if let Some(m)=slot.timing.as_mut(){if let Some(ns)=m.retire(){if slot.producer{diag::add(C::ProducerCopySamples,1);diag::add(C::ProducerCopyGpuNs,ns);}}}
     if slot.bounce.as_ref().is_some_and(|b| b.1 > RETAINED_BYTES) {
         return; // Never pooled; release without holding the shared queue lock.
     }

@@ -75,6 +75,7 @@ impl SnapshotPage {
         }
         let cap=n.max(64<<10).checked_next_power_of_two()?;
         if PAGE_BYTES.fetch_update(Ordering::AcqRel,Ordering::Relaxed,|v|v.checked_add(cap as u64).filter(|&n|n<=PAGE_BUDGET)).is_err(){diag::add(C::PagesRefused,1);return None;}
+        let phase=diag::now();
         let made=(||{
             let host=crate::host::host_made()?;
             static BAR:OnceLock<bool>=OnceLock::new();
@@ -85,6 +86,7 @@ impl SnapshotPage {
             let (resource,ptr,wb)=direct.map(|(r,p)|(r,p,false)).or_else(||host.upload_buffer_maybe_wb(cap as u64,true))?;
             Some(Self{resource,ptr:ptr as usize,capacity:cap,used:0,bar,write_combined:!wb})
         })();
+        diag::elapsed(C::PageAllocateNs,phase);
         if made.is_none(){PAGE_BYTES.fetch_sub(cap as u64,Ordering::Relaxed);diag::add(C::PagesRefused,1);}else{diag::add(C::PagesNew,1);diag::add(C::PagesBytes,cap as u64);}
         made
     }
@@ -207,7 +209,7 @@ fn make()->Option<Arc<Shadow>>{
 }
 fn snapshot_piece(p:&mut LivePending,start:usize,a:usize,b:usize){
     let n=b-a;
-    let sample=diag::sampled();if sample.is_some(){diag::add(C::ProducerSamples,1);}
+    let sample=diag::sampled(true);if sample.is_some(){diag::add(C::ProducerSamples,1);}
     let empty=p.pending.is_empty();
     let source;
     if let Some((index,dst,write_combined))=p.reserve_mapped(n){
@@ -258,14 +260,14 @@ fn snapshot(at:usize,len:usize,kind:usize) {
     let f=feed();
     let rel=at-start;
     diag::event(kind,len);
-    let sampled=diag::sampled();
+    let sampled=diag::sampled(false);if sampled.is_some(){diag::add(C::ProducerGateSamples,1);}
     if rel/STRIPE==(rel+len-1)/STRIPE {
         let ranges=f.ranges.read().unwrap_or_else(|e|e.into_inner());
         diag::elapsed(C::ProducerGateNs,sampled);
         if !active(){return;}
         let t=sampled.map(|_|std::time::Instant::now());
         let mut p=shard_lock(f,rel);
-        diag::elapsed(C::ProducerShardNs,t);
+        diag::elapsed(C::ProducerShardNs,t);if t.is_some(){diag::add(C::ProducerShardSamples,1);}
         if ranges.iter().all(|&(a,b)|b<=at||a>=at+len) {
             snapshot_piece(&mut p,start,at,at+len);
         }else{
@@ -377,7 +379,7 @@ pub(crate) fn send(host:&crate::host::Host,batch:Batch){
     let mut i=0;while i<t.flights.len(){
         if t.flights[i].0<=completed {
             let (_,mut upload)=t.flights.swap_remove(i);
-            if let Some(m)=upload.timing.as_mut(){m.retire();}
+            if let Some(m)=upload.timing.as_mut(){let _=m.retire();}
             if let Some(slot)=upload.bounce.take(){crate::host::upq::give_back(slot);}
             for page in upload.pages.drain(..){page.put();}
             if t.free.len()<4&&upload.capacity<=64<<20{t.free.push(upload);}
